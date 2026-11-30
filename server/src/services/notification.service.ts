@@ -3,6 +3,7 @@ import { getPlugin, getAllPlugins } from '../notifications/registry';
 import type { NotificationPayload } from '../notifications/types';
 import { logger } from '../utils/logger';
 import { config } from '../config';
+import { obligateService } from './obligate.service';
 import type { NotificationChannel, NotificationBinding } from '@oblihub/shared';
 
 interface ChannelRow {
@@ -12,6 +13,16 @@ interface ChannelRow {
 
 interface BindingRow {
   id: number; channel_id: number; scope: string; scope_id: number | null; override_mode: string;
+}
+
+/** This instance's public URL for the alerts (several instances often share a channel), or undefined. */
+async function instanceUrl(): Promise<string | undefined> {
+  try {
+    return (await obligateService.getCanonicalOrigin()) ?? undefined;
+  } catch (err) {
+    logger.debug({ err }, 'Notification: instance URL unavailable');
+    return undefined;
+  }
 }
 
 function rowToChannel(row: ChannelRow): NotificationChannel {
@@ -75,6 +86,7 @@ export const notificationService = {
   // -- Send --
   async sendForStack(stackId: number | null, stackName: string, payload: NotificationPayload): Promise<void> {
     payload.appName = config.appName;
+    payload.instanceUrl ??= await instanceUrl();
 
     // Resolve channels: global bindings + stack bindings
     const globalBindings = await this.getBindings('global', null);
@@ -129,6 +141,7 @@ export const notificationService = {
       image: 'nginx:latest', eventType: 'test',
       message: 'This is a test notification from Oblihub.',
       timestamp: new Date().toISOString(), appName: config.appName,
+      instanceUrl: await instanceUrl(),
     });
   },
 

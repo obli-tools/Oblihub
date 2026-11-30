@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react';
 import { Shield, Zap, Lock, Globe, Moon, Plus, Trash2 } from 'lucide-react';
-import { findContainerPort, suggestProxyPort } from '@oblihub/shared';
+import { findContainerPort, suggestProxyPort, TLS_PROFILE_LABELS, TLS_PROTOCOLS, TLS_MODERN_CIPHERS, TLS_LEGACY_WINDOWS_EXTRA_CIPHERS, REFERRER_POLICIES, advancedConfigConflicts, resolveTlsSettings, type TlsProfile, type TlsProtocol, type SecurityHeaders, type FrameOptions, type ReferrerPolicy } from '@oblihub/shared';
+import { honeypotApi } from '@/api/bans.api';
 import type { ProxyHost, Certificate, AccessList, CustomPage, Container, AzureAuthProvider, ProxyHostRoute, Stack, EngineSummary } from '@oblihub/shared';
 import { useEngineSummaries } from '../hooks/useEngineSummaries';
 import { ContainerPicker } from './ContainerPicker';
@@ -383,7 +384,67 @@ function SslTab({ editing, setEditing, certs, hosts, certMode, setCertMode, acme
         <ToggleCell disabled={certMode === 'none'} active={!!editing.hstsEnabled}   onToggle={() => setEditing(h => h ? { ...h, hstsEnabled: !h.hstsEnabled } : null)}     icon={Shield} label="HSTS" />
         <ToggleCell disabled={certMode === 'none' || !editing.hstsEnabled} active={!!editing.hstsSubdomains} onToggle={() => setEditing(h => h ? { ...h, hstsSubdomains: !h.hstsSubdomains } : null)} icon={Shield} label="HSTS Subdomains" />
       </div>
+
+      <TlsProfileBlock editing={editing} setEditing={setEditing} disabled={certMode === 'none'} />
     </>
+  );
+}
+
+/** TLS profile: Modern (default), Old Windows compatible, or Custom protocols / ciphers. */
+function TlsProfileBlock({ editing, setEditing, disabled }: { editing: ProxyHostEditorProps['editing']; setEditing: ProxyHostEditorProps['setEditing']; disabled: boolean }) {
+  const profile: TlsProfile = editing.tlsProfile ?? 'modern';
+  const protocols = editing.tlsProtocols ?? TLS_PROTOCOLS;
+  const effective = resolveTlsSettings(editing);
+  const setProfile = (next: TlsProfile) => setEditing(h => {
+    if (!h) return null;
+    if (next !== 'custom') return { ...h, tlsProfile: next, tlsProtocols: null, tlsCiphers: null, tlsPreferServerCiphers: null };
+    // Start the custom profile from what the host serves now.
+    const cur = resolveTlsSettings(h);
+    return { ...h, tlsProfile: 'custom', tlsProtocols: h.tlsProtocols ?? cur.protocols, tlsCiphers: h.tlsCiphers ?? cur.ciphers, tlsPreferServerCiphers: h.tlsPreferServerCiphers ?? cur.preferServerCiphers };
+  });
+  const toggleProtocol = (proto: TlsProtocol) => setEditing(h => {
+    if (!h) return null;
+    const cur = h.tlsProtocols ?? TLS_PROTOCOLS;
+    return { ...h, tlsProtocols: cur.includes(proto) ? cur.filter(p => p !== proto) : TLS_PROTOCOLS.filter(p => p === proto || cur.includes(p)) };
+  });
+  return (
+    <div className={`rounded-lg border border-border p-3 space-y-2 ${disabled ? 'opacity-50' : ''}`}>
+      <div className="flex items-center gap-3">
+        <label className="text-xs font-medium text-text-secondary">TLS profile</label>
+        <select value={profile} disabled={disabled} onChange={e => setProfile(e.target.value as TlsProfile)}
+          className="flex-1 rounded border border-border bg-bg-tertiary px-2 py-1 text-xs text-text-primary">
+          {(Object.keys(TLS_PROFILE_LABELS) as TlsProfile[]).map(k => <option key={k} value={k}>{TLS_PROFILE_LABELS[k]}</option>)}
+        </select>
+      </div>
+      {profile === 'legacy-windows' && (
+        <p className="text-[10px] text-text-muted">
+          For Windows 7 / Server 2008 R2 / 2012 R2 (BITS, PowerShell, installers): their TLS stack can't do ECDHE-RSA + AES-GCM.
+          Adds <code className="font-mono">{TLS_LEGACY_WINDOWS_EXTRA_CIPHERS}</code> after the GCM suites, server order on, so recent clients keep GCM.
+        </p>
+      )}
+      {profile === 'custom' && (
+        <div className="space-y-2">
+          <div className="flex items-center gap-3 text-xs text-text-secondary">
+            {TLS_PROTOCOLS.map(proto => (
+              <label key={proto} className="flex items-center gap-1">
+                <input type="checkbox" disabled={disabled} checked={protocols.includes(proto)} onChange={() => toggleProtocol(proto)} /> {proto.replace('TLSv', 'TLS ')}
+              </label>
+            ))}
+            <label className="flex items-center gap-1 ml-auto">
+              <input type="checkbox" disabled={disabled} checked={!!editing.tlsPreferServerCiphers} onChange={e => setEditing(h => h ? { ...h, tlsPreferServerCiphers: e.target.checked } : null)} /> ssl_prefer_server_ciphers
+            </label>
+          </div>
+          <textarea value={editing.tlsCiphers ?? ''} disabled={disabled || !protocols.includes('TLSv1.2')} rows={3} spellCheck={false}
+            onChange={e => setEditing(h => h ? { ...h, tlsCiphers: e.target.value } : null)}
+            placeholder={TLS_MODERN_CIPHERS}
+            className="w-full rounded border border-border bg-[#0d1117] px-2 py-1 text-[11px] font-mono text-text-primary resize-none" />
+          <p className="text-[10px] text-text-muted">OpenSSL names separated by ":" (TLS 1.2 suites; TLS 1.3 suites are not set here). The save is refused if <code>nginx -t</code> rejects them.</p>
+        </div>
+      )}
+      <p className="text-[10px] text-text-muted font-mono break-all">
+        ssl_protocols {effective.protocols.join(' ')}; ssl_prefer_server_ciphers {effective.preferServerCiphers ? 'on' : 'off'};
+      </p>
+    </div>
   );
 }
 
@@ -661,6 +722,8 @@ function OthersTab({ editing, setEditing, customPages, allContainers }: ProxyHos
         </div>
       </div>
 
+      <SecurityHeadersBlock editing={editing} setEditing={setEditing} />
+
       <div>
         <label className="text-xs font-medium text-text-secondary block mb-1.5">Custom Response Headers</label>
         <div className="space-y-1.5 mb-2">
@@ -703,8 +766,54 @@ function OthersTab({ editing, setEditing, customPages, allContainers }: ProxyHos
   );
 }
 
+/** X-Frame-Options / X-Content-Type-Options / Referrer-Policy, sent on every response. */
+function SecurityHeadersBlock({ editing, setEditing }: { editing: ProxyHostEditorProps['editing']; setEditing: ProxyHostEditorProps['setEditing'] }) {
+  const h: SecurityHeaders = editing.securityHeaders ?? {};
+  const set = (patch: Partial<SecurityHeaders>) => setEditing(ed => {
+    if (!ed) return null;
+    const next = { ...(ed.securityHeaders ?? {}), ...patch };
+    const empty = !next.frameOptions && !next.contentTypeNosniff && !next.referrerPolicy;
+    return { ...ed, securityHeaders: empty ? null : next };
+  });
+  const sel = 'rounded border border-border bg-bg-tertiary px-1.5 py-0.5 text-xs text-text-primary';
+  return (
+    <div>
+      <label className="text-xs font-medium text-text-secondary block mb-1.5">Security Headers</label>
+      <div className="grid grid-cols-3 gap-2 text-xs text-text-secondary">
+        <label className="flex flex-col gap-1">X-Frame-Options
+          <select value={h.frameOptions ?? ''} onChange={e => set({ frameOptions: (e.target.value || null) as FrameOptions | null })} className={sel}>
+            <option value="">— not sent —</option><option value="SAMEORIGIN">SAMEORIGIN</option><option value="DENY">DENY</option>
+          </select>
+        </label>
+        <label className="flex flex-col gap-1">X-Content-Type-Options
+          <select value={h.contentTypeNosniff ? 'nosniff' : ''} onChange={e => set({ contentTypeNosniff: e.target.value === 'nosniff' })} className={sel}>
+            <option value="">— not sent —</option><option value="nosniff">nosniff</option>
+          </select>
+        </label>
+        <label className="flex flex-col gap-1">Referrer-Policy
+          <select value={h.referrerPolicy ?? ''} onChange={e => set({ referrerPolicy: (e.target.value || null) as ReferrerPolicy | null })} className={sel}>
+            <option value="">— not sent —</option>
+            {REFERRER_POLICIES.map(v => <option key={v} value={v}>{v}</option>)}
+          </select>
+        </label>
+      </div>
+      <p className="text-[10px] text-text-muted mt-1">The app's own value of these headers is not removed: if it sends one too, add a "Remove" custom header for it.</p>
+    </div>
+  );
+}
+
 // ── Expert (advanced free-text) ──
 function ExpertTab({ editing, setEditing }: ProxyHostEditorProps) {
+  const conflicts = advancedConfigConflicts({
+    advancedConfig: editing.advancedConfig ?? null,
+    hasCertificate: !!editing.certificateId,
+    clientMaxBodySize: editing.clientMaxBodySize ?? null,
+    rateLimitRps: editing.rateLimitRps ?? null,
+    gzipEnabled: !!editing.gzipEnabled,
+    hstsEnabled: !!editing.hstsEnabled,
+    securityHeaders: editing.securityHeaders ?? null,
+    customResponseHeaders: editing.customResponseHeaders ?? null,
+  });
   return (
     <div>
       <label className="text-xs font-medium text-text-secondary block mb-1.5">Custom Nginx Configuration</label>
@@ -716,8 +825,17 @@ function ExpertTab({ editing, setEditing }: ProxyHostEditorProps) {
         placeholder={'# Injected inside the server { } block, after location /.\n# Use Routes tab for common sub-location cases;\n# this is the escape hatch for the rest.'}
         className="w-full rounded-lg border border-border bg-[#0d1117] px-3 py-2 text-xs font-mono text-text-primary focus:outline-none focus:ring-1 focus:ring-accent resize-none"
       />
+      {conflicts.length > 0 && (
+        <ul className="mt-1 space-y-0.5">
+          {conflicts.map(c => (
+            <li key={c.directive} className={`text-[11px] ${c.severity === 'error' ? 'text-status-down' : 'text-status-pending'}`}>
+              {c.severity === 'error' ? 'Refused on save: ' : 'Note: '}{c.message}
+            </li>
+          ))}
+        </ul>
+      )}
       <p className="text-[10px] text-text-muted mt-1">
-        Free-form nginx directives. Emitted at the server-scope after the main location block. Use with care — a bad snippet fails <code>nginx -t</code> and stops reloads until fixed.
+        Free-form nginx directives. Emitted at the server-scope after the main location block. Directives Oblihub generates (TLS, upload size, rate limit, gzip, headers set above) can't be repeated here. The save is refused if <code>nginx -t</code> rejects the result.
       </p>
     </div>
   );
@@ -735,8 +853,8 @@ function HoneypotTab({ editing, setEditing }: ProxyHostEditorProps) {
   useEffect(() => {
     if (!editId) { setPaths([]); setLoading(false); return; }
     Promise.all([
-      import('@/api/bans.api').then(m => m.honeypotApi.listForHost(editId).catch(() => [])),
-      import('@/api/bans.api').then(m => m.honeypotApi.getDefaults().catch(() => [])),
+      honeypotApi.listForHost(editId).catch(() => []),
+      honeypotApi.getDefaults().catch(() => [] as string[]),
     ]).then(([hostPaths, defaults]) => {
       setPaths(hostPaths.map(p => ({ path: p.path, enabled: p.enabled })));
       setPresetPreview(defaults);
@@ -765,7 +883,6 @@ function HoneypotTab({ editing, setEditing }: ProxyHostEditorProps) {
     if (!editId) return;
     setSaving(true);
     try {
-      const { honeypotApi } = await import('@/api/bans.api');
       await honeypotApi.replaceAll(editId, paths);
     } finally { setSaving(false); }
   };

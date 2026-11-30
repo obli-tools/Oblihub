@@ -103,6 +103,11 @@ export const authService = {
     const user = await db<UserRow>('users').where({ id }).first();
     if (!user) return null;
     const [row] = await db<UserRow>('users').where({ id }).update({ is_active: !user.is_active, updated_at: new Date() }).returning('*');
+    if (row && !row.is_active) {
+      // A disabled account loses its AI access keys for good (re-enabling it does not revive them).
+      const { aiKeysService } = await import('./aiKeys/aiKeys.service');
+      await aiKeysService.revokeAllForUser(id, 'Account disabled');
+    }
     return row ? rowToUser(row) : null;
   },
 

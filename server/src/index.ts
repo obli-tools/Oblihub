@@ -142,6 +142,20 @@ async function main() {
   // Hourly retention purges: ip_geo_cache (30 d), update_history (365 d),
   // managed_stack_deploy_history (last 100 per stack or 90 d)
   startRetentionWorker();
+  // AI access keys, hourly: permanent bans pushed to Obliguard again before its 7-day cap, audit
+  // kept 180 days. Errors are logged, never thrown.
+  setInterval(() => {
+    void (async () => {
+      try {
+        const { keyBans } = await import('./services/aiKeys/keyBans');
+        const { purgeOldKeyAudit } = await import('./services/aiKeys/keyAudit');
+        await keyBans.refreshObliguard();
+        await purgeOldKeyAudit();
+      } catch (err) {
+        logger.warn({ err: err instanceof Error ? err.message : String(err) }, 'AI access keys hourly job failed');
+      }
+    })();
+  }, 60 * 60 * 1000).unref();
 
   // Start uptime monitoring worker
   await startUptimeWorker();

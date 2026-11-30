@@ -1,6 +1,7 @@
 import { dockerService } from '../services/docker.service';
 import { stackService } from '../services/stack.service';
 import { engineService } from '../services/engine.service';
+import { schedulerService } from '../services/scheduler.service';
 import { logger } from '../utils/logger';
 import { config } from '../config';
 import { withTimeout } from '../utils/withTimeout';
@@ -57,6 +58,9 @@ async function pass(): Promise<number> {
     }
 
     void Promise.allSettled(followUps);
+
+    // A stack that appeared during this pass gets its update checks (startAll only covers boot).
+    await schedulerService.scheduleMissing().catch((err) => logger.error({ err }, 'Scheduling new stacks failed'));
 
     // Signal clients to re-fetch via API (which filters by team/permissions).
     // DO NOT broadcast stack data via socket - it bypasses team/permission checks.

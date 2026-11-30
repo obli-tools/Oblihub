@@ -2,7 +2,7 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-import clientPkg from './package.json' assert { type: 'json' };
+import clientPkg from './package.json' with { type: 'json' };
 
 export default defineConfig({
   plugins: [react()],

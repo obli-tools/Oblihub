@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { stackController } from '../controllers/stack.controller';
 import { sleepController } from '../controllers/sleep.controller';
+import { agentContainerController } from '../controllers/agentContainer.controller';
 import { requireAuth } from '../middleware/auth';
 import { requirePermission, requireContainerAccess } from '../middleware/permissions';
 
@@ -26,5 +27,10 @@ router.patch('/:id/sleep-config', requirePermission('stacks.manage'), requireCon
 router.post('/:id/sleep', requirePermission('stacks.stop'), requireContainerAccess(), sleepController.sleepNow);
 router.post('/:id/wake', requirePermission('stacks.stop'), requireContainerAccess(), sleepController.wakeNow);
 router.get('/:id/wake-status', requirePermission('stacks.view'), requireContainerAccess(), sleepController.wakeStatus);
+
+// Bounded logs (one request, not followed) and a one-shot command (access keys only).
+router.get('/:id/logs', requirePermission('containers.logs'), requireContainerAccess(), agentContainerController.logs);
+router.post('/:id/exec', requirePermission('containers.console'), requireContainerAccess(), agentContainerController.exec);
+router.post('/:id/shell', requirePermission('containers.console'), requireContainerAccess(), agentContainerController.openShell);
 
 export default router;

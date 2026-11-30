@@ -63,7 +63,7 @@ export interface DockerResourceUpdate {
 }
 
 const PRIORITIES: readonly StackPriority[] = ['critical', 'normal', 'opportunistic'];
-const SIGNAL_SOURCES: readonly YieldSignalSource[] = ['nginx-traffic', 'gpu-util', 'webhook'];
+const SIGNAL_SOURCES: readonly YieldSignalSource[] = ['nginx-traffic', 'gpu-util', 'nginx-and-gpu', 'webhook'];
 const YIELD_MODES: readonly YieldMode[] = ['pause', 'stop'];
 
 const SERVICE_LABEL = 'com.docker.compose.service';
@@ -481,7 +481,7 @@ function toNumber(v: unknown): number {
 /**
  * Validates the `mps` block of a PUT body. Missing/null → null. An enabled block needs an
  * Opportunistic stack (a Critical client would share the MPS server's fault domain and queue behind
- * the miner) and at least one visible GPU. That enabling is admin-only (the clients get `ipc: host`)
+ * the opportunistic stack) and at least one visible GPU. That enabling is admin-only (the clients get `ipc: host`)
  * is checked in apply() (mpsChangeRefused), which knows the stored block. The settings of a disabled
  * block are kept (validated) so toggling MPS off and on again keeps them.
  */
@@ -721,7 +721,7 @@ function assertMpsAllowed(caps: CapabilitiesContext, mps: MpsSettings, snap: Eng
 }
 
 /**
- * Restart visibility for MPS clients: a VRAM cap below the miner's working set makes it
+ * Restart visibility for MPS clients: a VRAM cap below the workload's working set makes it
  * crash-loop, which only the restart counter shows. Read-only inspects on the stack's engine;
  * orphaned rows and failures are left out.
  */
@@ -842,7 +842,7 @@ async function composeApply(stack: Stack, caps: CapabilitiesContext, clearing: b
   const target = caps.target;
   if (!target) return result('stored-only', false, caps.capabilities.reason ?? 'Not compose-manageable');
 
-  // An `up` now would start a miner while its Critical stack is busy.
+  // An `up` now would start an opportunistic stack while its Critical stack is busy.
   if (await isYieldedByWatchdog(stack.id)) {
     deferApply(stack.id);
     return result('compose', true, DEFERRED_MESSAGE, { deferred: true });
@@ -1255,6 +1255,7 @@ export const resourceLimitsService = {
       yieldSignalSource: typeof b.yieldSignalSource === 'string' && SIGNAL_SOURCES.includes(b.yieldSignalSource as YieldSignalSource)
         ? b.yieldSignalSource as YieldSignalSource
         : null,
+      yieldArmSeconds: b.yieldSignalSource === 'nginx-and-gpu' ? clamp(b.yieldArmSeconds, 10, 86400) : null,
       yieldIdleTimeoutSeconds: clamp(b.yieldIdleTimeoutSeconds, 1, 86400),
       yieldMode: typeof b.yieldMode === 'string' && YIELD_MODES.includes(b.yieldMode as YieldMode) ? b.yieldMode as YieldMode : null,
       // Body-level MPS rules here (Opportunistic, visible GPU, allow-listed directory); the admin rule

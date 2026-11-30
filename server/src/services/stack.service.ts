@@ -1,6 +1,6 @@
 import { db } from '../db';
 import { parseStackMaintenance } from './maintenance.service';
-import type { Stack, Container, ContainerStatus, SleepMode, SleepState, ResourceLimits, ContainerPort, RawPortBinding, EngineHostSnapshot, StackMaintenance } from '@oblihub/shared';
+import type { Stack, Container, ContainerStatus, ContainerRuntimeState,SleepMode, SleepState, ResourceLimits, ContainerPort, RawPortBinding, EngineHostSnapshot, StackMaintenance } from '@oblihub/shared';
 import { normalizeDockerPorts } from '@oblihub/shared';
 import { dockerService, type DiscoveredContainer } from './docker.service';
 import { logger } from '../utils/logger';
@@ -38,6 +38,7 @@ interface ContainerRow {
   current_digest: string | null;
   latest_digest: string | null;
   status: string;
+  runtime_state?: string | null;
   error_message: string | null;
   excluded: boolean;
   container_config: unknown;
@@ -130,6 +131,14 @@ const PORT_SEED_TIMEOUT_MS = 5_000;
 /** Timeouts after which a pass stops seeding: a slow engine must not stall discovery of every engine. */
 const PORT_SEED_MAX_TIMEOUTS = 2;
 
+const RUNTIME_STATES: ReadonlySet<string> = new Set(['running', 'paused', 'restarting', 'created', 'exited', 'removing', 'dead']);
+
+/** Docker's container state as stored / exposed; anything unexpected → null (shown as unknown). */
+function toRuntimeState(raw: string | null | undefined): ContainerRuntimeState | null {
+  const s = typeof raw === 'string' ? raw.toLowerCase() : '';
+  return RUNTIME_STATES.has(s) ? s as ContainerRuntimeState : null;
+}
+
 function rowToContainer(row: ContainerRow): Container {
   const ports = parsePortsColumn(row.ports);
   const containerConfig = parseJsonObject(row.container_config);
@@ -144,6 +153,7 @@ function rowToContainer(row: ContainerRow): Container {
     currentDigest: row.current_digest,
     latestDigest: row.latest_digest,
     status: row.status as ContainerStatus,
+    runtimeState: toRuntimeState(row.runtime_state),
     errorMessage: row.error_message,
     excluded: row.excluded,
     lastCheckedAt: row.last_checked_at?.toISOString() ?? null,
@@ -519,6 +529,7 @@ export const stackService = {
             image: c.image,
             image_tag: c.imageTag,
             container_config: configJson,
+            runtime_state: toRuntimeState(c.state),
             updated_at: new Date(),
           };
           if (portsJson !== undefined) update.ports = portsJson;
@@ -552,6 +563,7 @@ export const stackService = {
             image: c.image,
             image_tag: c.imageTag,
             status: isStopped ? 'stopped' : 'unknown',
+            runtime_state: toRuntimeState(c.state),
             ports: portsJson ?? '[]',
             container_config: configJson,
           });

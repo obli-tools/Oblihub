@@ -1,6 +1,6 @@
 {
   "name": "@oblihub/client",
-  "version": "1.0.124",
+  "version": "1.0.131",
   "private": true,
   "type": "module",
   "scripts": {

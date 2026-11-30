@@ -488,6 +488,25 @@ export const managedStackController = {
       const { name, composeContent, envContent, teamId, engineId, registryCredentials, gitUsername, gitToken, composePath, buildEnabled, pollGitIntervalS } = req.body;
       if (!name || !composeContent) throw new AppError(400, 'Name and compose content are required');
 
+      // An AI access key (keyRoutes 'managed-create': engine inside the key, compose checked). The new
+      // stack joins the key's perimeter (aiKeyAuth records it); for a non-admin creator its row also
+      // goes to the creator's first team, so the creator sees it — never to the key's own view of teams.
+      if (req.aiKey) {
+        if (engineId != null && !Number.isInteger(engineId)) throw new AppError(400, 'engineId must be an integer or null');
+        await assertCallerMayTakeProject(session, toComposeProject(name), engineId ?? null);
+        let creatorTeamId: number | null = null;
+        if (!req.aiKey.ownerIsAdmin) {
+          const { teamService } = await import('../services/team.service');
+          const own = await teamService.getOwnTeamsForUser(req.aiKey.userId);
+          if (own.length === 0) throw new AppError(403, 'The creator of this key must be in a team to create stacks');
+          creatorTeamId = own[0].id;
+        }
+        const stack = await managedStackService.create({ name, composeContent, envContent, engineId, registryCredentials, gitUsername, gitToken, composePath, buildEnabled, pollGitIntervalS });
+        if (creatorTeamId !== null) await claimStackRowForTeam(stack, creatorTeamId);
+        res.json({ success: true, data: stack });
+        return;
+      }
+
       // Non-admin must have a team to create a stack
       if (session.role !== 'admin') {
         const { teamService } = await import('../services/team.service');

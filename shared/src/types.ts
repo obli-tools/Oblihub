@@ -1,4 +1,5 @@
 import type { StackMaintenance } from './maintenance';
+import type { TlsProfile, TlsProtocol, SecurityHeaders } from './proxyTls';
 // ── User types ──
 export type UserRole = 'admin' | 'user';
 
@@ -105,6 +106,8 @@ export interface TailscaleStatus {
 
 // ── Stack types ──
 export type ContainerStatus = 'up_to_date' | 'update_available' | 'updating' | 'error' | 'unknown' | 'checking' | 'excluded' | 'stopped';
+/** Docker state of a container as discovery last saw it (null: not seen since the upgrade). */
+export type ContainerRuntimeState = 'running' | 'paused' | 'restarting' | 'created' | 'exited' | 'removing' | 'dead';
 
 export type SleepMode = 'stop' | 'pause';
 export type SleepState = 'awake' | 'sleeping' | 'waking' | 'wake_failed';
@@ -112,7 +115,14 @@ export type SleepState = 'awake' | 'sleeping' | 'waking' | 'wake_failed';
 // ── Resource limits + priority tiers ──
 export type StackPriority = 'critical' | 'normal' | 'opportunistic';
 export type YieldMode = 'pause' | 'stop';
-export type YieldSignalSource = 'nginx-traffic' | 'gpu-util' | 'webhook';
+/**
+ * What makes a Critical stack "busy" (set on the Critical stack):
+ * - nginx-traffic: proxied traffic (and the busy webhook);
+ * - gpu-util: traffic OR GPU activity;
+ * - nginx-and-gpu: GPU activity, but only within `yieldArmSeconds` of proxied traffic — real jobs,
+ *   not a client that connects and loads its tools. The busy webhook always counts on its own.
+ */
+export type YieldSignalSource = 'nginx-traffic' | 'gpu-util' | 'nginx-and-gpu' | 'webhook';
 
 /** Opt-in NVIDIA MPS client settings. Admin only; Opportunistic, Oblihub-managed compose stacks on
  *  GPU-capable engines only. Oblihub never starts/stops the MPS daemon and never changes compute mode. The client
@@ -137,6 +147,8 @@ export interface ResourceLimits {
   powerLimitWatts: Record<string, number> | null;
   yieldsToStackIds: number[] | null;
   yieldSignalSource: YieldSignalSource | null;
+  /** nginx-and-gpu only: how long proxied traffic keeps GPU activity counting (s). null = 600. */
+  yieldArmSeconds?: number | null;
   yieldIdleTimeoutSeconds: number | null;
   yieldMode: YieldMode | null;
   /** Absent in rows saved before MPS support; the server normalises it to null. */
@@ -217,7 +229,10 @@ export interface Container {
   imageTag: string;
   currentDigest: string | null;
   latestDigest: string | null;
+  /** UPDATE status (image check), not whether the container runs: see runtimeState. */
   status: ContainerStatus;
+  /** Docker state (running, paused, exited…); null until discovery has seen it. */
+  runtimeState?: ContainerRuntimeState | null;
   errorMessage: string | null;
   excluded: boolean;
   lastCheckedAt: string | null;
@@ -294,6 +309,21 @@ export interface EngineHostLive {
   stale: boolean;
 }
 
+/** A process using a GPU, with the container / stack it belongs to when Oblihub knows it. */
+export interface GpuProcess {
+  gpuIndex: string | null;
+  gpuUuid: string | null;
+  pid: number;
+  /** VRAM of the process (MB); null when the driver listed it without a compute context. */
+  usedMemoryMb: number | null;
+  /** Compute (SM %) of the process; null when the driver does not report per-process compute. */
+  computePercent: number | null;
+  /** null: a host process, or a container Oblihub has not discovered. */
+  containerName: string | null;
+  stackId: number | null;
+  stackName: string | null;
+}
+
 export interface EngineHostGpu {
   source: GpuStatsSource;
   status: GpuStatus;
@@ -302,6 +332,9 @@ export interface EngineHostGpu {
   live: GpuLiveStat[];
   /** Host-wide limits Oblihub re-applies after a host reboot, keyed by GPU uuid (or 'idx:<n>'). */
   desiredPowerLimits: Record<string, number>;
+  /** Processes using the GPUs (host agent only). null = not available (no agent sample yet, or an
+   *  older agent); [] = the GPUs run nothing. */
+  processes?: GpuProcess[] | null;
   powerLimitEditable: boolean;
   measuredAt: string | null;
 }
@@ -465,7 +498,7 @@ export interface MpsEngineStatus {
   gpus: Array<{ index: string; uuid: string | null; computeMode: string | null }>;
 }
 
-/** Restart visibility for MPS clients: a VRAM cap below the working set makes a miner crash-loop. */
+/** Restart visibility for MPS clients: a VRAM cap below the working set makes the workload crash-loop. */
 export interface MpsClientInfo {
   dockerId: string;
   name: string;
@@ -812,6 +845,13 @@ export interface ProxyHost {
   gzipEnabled: boolean;
   corsEnabled: boolean;
   customResponseHeaders: { name: string; value: string; action: 'add' | 'remove' }[] | null;
+  /** TLS profile (`modern` = the historical fixed settings); protocols / ciphers / prefer only for `custom`. */
+  tlsProfile: TlsProfile;
+  tlsProtocols: TlsProtocol[] | null;
+  tlsCiphers: string | null;
+  tlsPreferServerCiphers: boolean | null;
+  /** X-Frame-Options / X-Content-Type-Options / Referrer-Policy, sent with `always`. */
+  securityHeaders: SecurityHeaders | null;
   errorPageId: number | null;
   // List of all access lists attached to this host. The proxy enforces the UNION of their
   // allow rules and auth entries — i.e. a visitor is granted if their IP matches ANY list, or
@@ -1212,7 +1252,7 @@ export interface WorkflowRun {
 
 // ── Honeypot / IP ban ──
 
-export type BanSourceType = 'honeypot-path' | 'honeypot-acl' | 'manual' | 'obliguard-sync';
+export type BanSourceType = 'honeypot-path' | 'honeypot-acl' | 'manual' | 'obliguard-sync' | 'ai-keys';
 
 export interface BannedIp {
   id: number;

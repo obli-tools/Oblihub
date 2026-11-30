@@ -54,7 +54,7 @@ const COMPOSE_ONEOFF_LABEL = 'com.docker.compose.oneoff';
 
 const LIST_TIMEOUT_MS = 30_000;
 const PAUSE_TIMEOUT_MS = 30_000;
-// No `t` is sent with stop, so the container's own stop_grace_period applies (a miner may need a while
+// No `t` is sent with stop, so the container's own stop_grace_period applies (a GPU workload may need a while
 // to flush). The bound only protects the watchdog loop from a daemon that never answers.
 const STOP_TIMEOUT_MS = 5 * 60_000;
 const START_TIMEOUT_MS = 2 * 60_000;
@@ -245,7 +245,7 @@ async function planYield(
   for (const c of await listStackContainers(stack)) {
     if (services && !services.has(powerKeyOf(stack.composeProject, c))) continue;
     if (c.protectedReason) { skipped.push({ name: c.name, reason: c.protectedReason }); continue; }
-    // 'restarting' = crash-looping, waiting out its restart back-off (a miner whose VRAM cap is below
+    // 'restarting' = crash-looping, waiting out its restart back-off (a workload whose VRAM cap is below
     // its working set). Docker counts it as running, so a stop acts on it and cancels the pending
     // restart, as the `docker compose stop` this module replaced did. Left out, it would come back on
     // the shared GPU and, never journalled, never be enforced. Pause mode cannot freeze it (no process

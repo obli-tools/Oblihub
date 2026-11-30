@@ -8,6 +8,8 @@ export interface NotificationPayload {
   message?: string;
   timestamp: string;
   appName?: string;
+  /** Public URL of this Oblihub instance (APP_URL, else CLIENT_ORIGIN, else its base URL in Obligate). */
+  instanceUrl?: string;
 }
 
 export interface NotificationPlugin {

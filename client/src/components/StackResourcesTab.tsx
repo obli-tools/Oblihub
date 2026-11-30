@@ -112,7 +112,7 @@ function gpuIndexSet(ids: string[] | null | undefined, hostGpus: GpuInfo[]): Set
 }
 
 function criticalSignalLabel(cs: CriticalStackRef): string {
-  return cs.signalSource === 'gpu-util' ? 'nginx + gpu-util' : 'nginx';
+  return cs.signalSource === 'gpu-util' ? 'nginx + gpu-util' : cs.signalSource === 'nginx-and-gpu' ? 'nginx AND gpu-util' : 'nginx';
 }
 
 function EngineBadge({ engine }: { engine: EngineSummary | null }) {
@@ -300,7 +300,7 @@ export function StackResourcesTab({ stackId }: Props) {
     const engineId = info.engine.id;
     const mine = gpuIndexSet(limits.visibleGpuIds, info.hostGpus);
     if (mine.size === 0) return false;
-    // Probed GPU-less (a CPU-only miner): the server never counts it as sharing a GPU, so it must
+    // Probed GPU-less (a CPU-only workload): the server never counts it as sharing a GPU, so it must
     // not trigger the shared-GPU warning either. Absent from older servers.
     const gpuLess = new Set(info.gpuLessOpportunisticStackIds ?? []);
     // The GPUs each Opportunistic stack's containers were actually granted, which is what the
@@ -725,20 +725,46 @@ export function StackResourcesView({
       {limits.priority === 'critical' && (
         <div className="rounded-lg border border-border bg-bg-tertiary p-3 space-y-2">
           <div className="text-xs font-medium text-text-muted uppercase tracking-wider">Activity signal</div>
-          <label className={`flex items-center gap-2 text-xs ${labelCls(readOnly)}`}>
-            <input
-              type="checkbox"
-              checked={limits.yieldSignalSource === 'gpu-util'}
-              onChange={e => setLimits({ ...limits, yieldSignalSource: e.target.checked ? 'gpu-util' : 'nginx-traffic' })}
-              disabled={readOnly}
-            />
-            <span className="text-text-primary">Also treat GPU utilization as activity (gpu-util)</span>
-          </label>
-          <div className="text-[11px] text-text-muted">Proxied traffic and the busy webhook always count.</div>
+          {([
+            ['nginx-traffic', 'Proxied traffic', 'Any request through the proxy counts.'],
+            ['gpu-util', 'Traffic OR GPU', 'Proxied traffic, or GPU work of this stack.'],
+            ['nginx-and-gpu', 'Traffic AND GPU (real jobs)', 'GPU work of this stack, only when proxied traffic came shortly before: a client that connects and loads its tools does not count.'],
+          ] as const).map(([value, title, hint]) => (
+            <label key={value} className={`flex items-start gap-2 text-xs ${labelCls(readOnly)}`}>
+              <input
+                type="radio"
+                name="yield-signal"
+                className="mt-0.5"
+                checked={(limits.yieldSignalSource ?? 'nginx-traffic') === value || (value === 'nginx-traffic' && limits.yieldSignalSource === 'webhook')}
+                onChange={() => setLimits({ ...limits, yieldSignalSource: value })}
+                disabled={readOnly}
+              />
+              <span>
+                <span className="text-text-primary">{title}</span>
+                <span className="block text-[11px] text-text-muted">{hint}</span>
+              </span>
+            </label>
+          ))}
+          {limits.yieldSignalSource === 'nginx-and-gpu' && (
+            <label className={`flex items-center gap-2 text-xs ${labelCls(readOnly)}`}>
+              <span className="text-text-secondary">Traffic keeps GPU work counting for</span>
+              <input
+                type="number"
+                min={10}
+                max={86400}
+                value={limits.yieldArmSeconds ?? 600}
+                onChange={e => setLimits({ ...limits, yieldArmSeconds: e.target.value === '' ? null : Number(e.target.value) })}
+                disabled={readOnly}
+                className="w-20 rounded border border-border bg-bg-secondary px-2 py-0.5 text-xs text-text-primary"
+              />
+              <span className="text-text-muted">sec</span>
+            </label>
+          )}
+          <div className="text-[11px] text-text-muted">The busy webhook always counts. With the host agent, GPU work is attributed to this stack's own processes.</div>
           {sharesGpuWithOpportunistic && (
             <div className="flex items-start gap-1.5 rounded border border-status-warning/40 bg-status-warning/10 p-2 text-[11px] text-status-warning">
               <AlertTriangle size={12} className="shrink-0 mt-0.5" />
-              <span>On shared GPUs, gpu-util only keeps miners yielded; the first yield comes from traffic or the webhook.</span>
+              <span>On shared GPUs, gpu-util only keeps opportunistic stacks yielded; the first yield comes from traffic or the webhook.</span>
             </div>
           )}
         </div>
@@ -873,7 +899,7 @@ const DEFAULT_MPS_PIPE_DIR = MPS_PIPE_DIRS[0];
 const EMPTY_MPS: MpsSettings = { enabled: false, activeThreadPercentage: null, pinnedMemLimitGb: null, pipeDirectory: null };
 const EXCLUSIVE_PROCESS = 'Exclusive_Process';
 
-/** Largest VRAM the MPS cap leaves a paused miner holding, when every visible GPU has a cap; null
+/** Largest VRAM the MPS cap leaves a paused workload holding, when every visible GPU has a cap; null
  *  otherwise (an uncapped visible GPU can keep all of its memory). */
 function mpsPauseCapGb(limits: ResourceLimits, hostGpus: GpuInfo[]): number | null {
   const pinned = limits.mps?.pinnedMemLimitGb;
@@ -1177,7 +1203,7 @@ export function MpsCard({
 
             <div>
               <div className="font-medium text-text-primary">VRAM cap per GPU</div>
-              <div className="mb-1.5 text-[10px] text-text-muted">CUDA_MPS_PINNED_DEVICE_MEM_LIMIT: allocations above it fail inside the miner. Empty = no cap.</div>
+              <div className="mb-1.5 text-[10px] text-text-muted">CUDA_MPS_PINNED_DEVICE_MEM_LIMIT: allocations above it fail inside the workload. Empty = no cap.</div>
               {visibleGpus.length === 0 ? (
                 <div className="text-[11px] text-text-muted">No visible GPU of this engine is known — VRAM caps need the engine's GPU list.</div>
               ) : (
@@ -1241,7 +1267,7 @@ export function MpsCard({
               {restarting && (
                 <div className="flex items-start gap-1.5 text-[11px] text-status-warning">
                   <AlertTriangle size={11} className="shrink-0 mt-0.5" />
-                  <span>Restarting — a VRAM cap below the miner's working set makes it crash-loop</span>
+                  <span>Restarting — a VRAM cap below the workload's working set makes it crash-loop</span>
                 </div>
               )}
             </div>
@@ -1265,12 +1291,12 @@ export function MpsCard({
           <div className="space-y-1">
             <div className="font-medium text-text-primary">Risks</div>
             <ul className="list-disc space-y-1 pl-4 text-[11px] text-text-muted">
-              <li><code className="font-mono">ipc: host</code> gives the miner's containers the host's IPC namespace (shared memory).</li>
-              <li>Settings are applied only while Oblihub sees a live daemon (checked at most 60 s before each deploy or Save); otherwise the miner runs as a plain CUDA process.</li>
-              <li>A VRAM cap below the miner's working set makes it crash-loop — watch the restart counts.</li>
-              <li>Changing any MPS setting recreates the miner's containers.</li>
+              <li><code className="font-mono">ipc: host</code> gives this stack's containers the host's IPC namespace (shared memory).</li>
+              <li>Settings are applied only while Oblihub sees a live daemon (checked at most 60 s before each deploy or Save); otherwise the stack runs as a plain CUDA process.</li>
+              <li>A VRAM cap below the workload's working set makes it crash-loop — watch the restart counts.</li>
+              <li>Changing any MPS setting recreates this stack's containers.</li>
               <li>The Critical stack is not an MPS client: it keeps VRAM isolation but no concurrent SM sharing — GPU time-slicing between them remains.</li>
-              <li>gpu-util is ambiguous on a shared GPU: it cannot tell the Critical's load from the miner's.</li>
+              <li>gpu-util is ambiguous on a shared GPU: it cannot tell the Critical's load from this stack's.</li>
             </ul>
           </div>
         </div>

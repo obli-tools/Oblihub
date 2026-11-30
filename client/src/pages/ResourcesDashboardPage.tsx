@@ -10,6 +10,7 @@ import type {
   StackPriority,
   GpuInfo,
   GpuLiveStat,
+  GpuProcess,
   DashStackState,
   EngineSummary,
   EngineHostSnapshot,
@@ -711,7 +712,7 @@ function signalCell(s: ResourcesDashStack): ReactNode {
   if (s.priority === 'critical') {
     return (
       <span className="font-mono text-[11px] text-text-secondary" title="Proxied traffic and the busy webhook always count">
-        {s.yieldSignalSource === 'gpu-util' ? 'nginx + gpu-util' : 'nginx'}
+        {s.yieldSignalSource === 'gpu-util' ? 'nginx + gpu-util' : s.yieldSignalSource === 'nginx-and-gpu' ? 'nginx AND gpu-util' : 'nginx'}
       </span>
     );
   }
@@ -823,6 +824,69 @@ function firstPositive(...values: Array<number | null | undefined>): number | nu
 
 /** Per-GPU card. Kept as its own component because it holds local state for the editable
  *  power-limit slider (pending wattage before Save + saving-in-flight flag). */
+/** The processes of one card. null passes through (no per-process view on this engine). */
+function processesFor(all: GpuProcess[] | null | undefined, g: GpuInfo): GpuProcess[] | null {
+  if (all == null) return null;
+  return all.filter(p => (p.gpuIndex != null && p.gpuIndex === g.index)
+    || (p.gpuUuid != null && g.uuid != null && p.gpuUuid.toLowerCase() === g.uuid.toLowerCase()));
+}
+
+/**
+ * Who uses this GPU: one line per process (grouped by container), with its compute (SM %) and
+ * VRAM. Compute per process comes from `nvidia-smi pmon`; a driver without it shows "n/a".
+ */
+function GpuProcessList({ processes, memTotalMb }: { processes: GpuProcess[] | null; memTotalMb: number }) {
+  if (processes == null) {
+    return (
+      <div className="mt-3 border-t border-border pt-2 text-[11px] text-text-muted">
+        Processes: not available (needs the host agent on this engine)
+      </div>
+    );
+  }
+  // One row per container (several worker processes of a container are summed).
+  const rows = new Map<string, { label: string; stack: string | null; stackId: number | null; pids: number[]; vram: number | null; compute: number | null }>();
+  for (const p of processes) {
+    const key = p.containerName ?? `pid:${p.pid}`;
+    const label = p.containerName ?? (p.pid > 0 ? `host process ${p.pid}` : 'process');
+    const r = rows.get(key) ?? { label, stack: p.stackName, stackId: p.stackId, pids: [], vram: null, compute: null };
+    if (p.pid > 0) r.pids.push(p.pid);
+    if (p.usedMemoryMb != null) r.vram = (r.vram ?? 0) + p.usedMemoryMb;
+    if (p.computePercent != null) r.compute = (r.compute ?? 0) + p.computePercent;
+    rows.set(key, r);
+  }
+  const list = [...rows.values()].sort((a, b) => (b.compute ?? -1) - (a.compute ?? -1) || (b.vram ?? 0) - (a.vram ?? 0));
+  return (
+    <div className="mt-3 border-t border-border pt-2">
+      <div className="mb-1 font-mono text-[10px] uppercase tracking-wider text-text-muted">Processes</div>
+      {list.length === 0 ? (
+        <div className="text-[11px] text-text-muted">No process on this GPU</div>
+      ) : (
+        <div className="space-y-1">
+          {list.map(r => (
+            <div key={r.label} className="flex items-center justify-between gap-2 font-mono text-[11px]" title={r.pids.length > 0 ? `PID ${r.pids.join(', ')}` : undefined}>
+              <span className="min-w-0 truncate text-text-primary">
+                {r.label}
+                {r.stack && (
+                  r.stackId != null
+                    ? <Link to={`/stack/${r.stackId}`} className="ml-1.5 text-text-muted hover:text-accent">({r.stack})</Link>
+                    : <span className="ml-1.5 text-text-muted">({r.stack})</span>
+                )}
+              </span>
+              <span className="shrink-0 text-text-muted">
+                <span className={r.compute != null && r.compute > 0 ? 'text-accent' : undefined}>
+                  compute {r.compute != null ? `${Math.min(100, r.compute).toFixed(0)}%` : 'n/a'}
+                </span>
+                {' · '}
+                VRAM {r.vram != null ? `${r.vram} MB${memTotalMb > 0 ? ` (${((r.vram / memTotalMb) * 100).toFixed(0)}%)` : ''}` : 'n/a'}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function GpuCard({
   gpu,
   live,
@@ -830,10 +894,12 @@ function GpuCard({
   editable,
   lockedReason,
   reappliedAfterReboot,
+  processes,
   onSaved,
 }: {
   gpu: GpuInfo;
   live: GpuLiveStat | undefined;
+  processes: GpuProcess[] | null;
   engineId: number;
   editable: boolean;
   lockedReason: string | null;
@@ -959,6 +1025,8 @@ function GpuCard({
         </div>
       </div>
 
+      <GpuProcessList processes={processes} memTotalMb={gpu.memoryTotalMb || live?.memoryTotalMb || 0} />
+
       {/* Editable host-wide power limit. Live throughout the app: any container using this GPU
        *  is throttled the moment nvidia-smi -pl returns. Discourage micro-tuning by requiring
        *  an explicit Save (avoids driver spam during slider drag). */}
@@ -1036,6 +1104,7 @@ function GpuGrid({ host, isAdmin, serverOutdated = false, onChanged }: { host: E
           editable={editable}
           lockedReason={editable ? null : lockedReason}
           reappliedAfterReboot={(g.uuid != null && desired[g.uuid] != null) || desired[`idx:${g.index}`] != null}
+          processes={processesFor(gpu.processes, g)}
           onSaved={onChanged}
         />
       ))}

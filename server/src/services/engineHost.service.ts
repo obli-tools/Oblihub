@@ -1,7 +1,7 @@
 import * as os from 'node:os';
 import type {
   DockerEngine, EngineHostAgentInfo, EngineHostFacts, EngineHostGpu, EngineHostLive, EngineHostSnapshot,
-  GpuInfo, GpuLiveStat, GpuPowerLimitResult, GpuStatsSource, GpuStatus,
+  GpuInfo, GpuLiveStat, GpuPowerLimitResult, GpuProcess, GpuStatsSource, GpuStatus,
 } from '@oblihub/shared';
 import { config } from '../config';
 import { db } from '../db';
@@ -338,7 +338,11 @@ async function buildSnapshot(engine: DockerEngine): Promise<EngineHostSnapshot> 
   // An agent sample exists but stopped arriving (stream stalled, engine slow).
   if (live.source !== 'local-os' && latest && !freshAgent) live.stale = true;
 
-  const gpu: EngineHostGpu = { ...buildGpu(facts, agent, latest, localGpu, isLocal), desiredPowerLimits: desired };
+  const gpu: EngineHostGpu = {
+    ...buildGpu(facts, agent, latest, localGpu, isLocal),
+    desiredPowerLimits: desired,
+    processes: latest && freshAgent ? await resolveGpuProcesses(id, latest.sample.gpu.processes) : null,
+  };
 
   let error: string | null = facts?.error ?? null;
   if (!error && facts?.fetchedAt != null && Date.now() - facts.fetchedAt > FACTS_STALE_MS) {
@@ -372,6 +376,48 @@ function snapshotWithTimeout(engine: DockerEngine): Promise<EngineHostSnapshot> 
  * MagicDNS name), and the engine-wide container counts include other users' containers: both are
  * dropped. cpuCount and ramBytes stay, the dashboard computes each stack's share of the host from them.
  */
+interface ContainerRef { containerName: string; stackId: number | null; stackName: string | null }
+/** Per engine: Docker short id (12 hex) → container row, refreshed at most every 10 s (the gpu-util
+ *  poller asks every 2 s). */
+const containerRefCache = new Map<number, { at: number; byShortId: Map<string, ContainerRef> }>();
+const CONTAINER_REF_TTL_MS = 10_000;
+
+async function containerRefs(engineId: number): Promise<Map<string, ContainerRef>> {
+  const cached = containerRefCache.get(engineId);
+  if (cached && Date.now() - cached.at < CONTAINER_REF_TTL_MS) return cached.byShortId;
+  const rows = await db('containers as c')
+    .leftJoin('stacks as s', 's.id', 'c.stack_id')
+    .where('c.engine_id', engineId)
+    .select('c.docker_id', 'c.container_name', 'c.stack_id', 's.name as stack_name') as Array<{
+      docker_id: string; container_name: string; stack_id: number | null; stack_name: string | null;
+    }>;
+  const byShortId = new Map<string, ContainerRef>();
+  for (const r of rows) {
+    byShortId.set(String(r.docker_id).slice(0, 12), { containerName: r.container_name, stackId: r.stack_id, stackName: r.stack_name });
+  }
+  containerRefCache.set(engineId, { at: Date.now(), byShortId });
+  return byShortId;
+}
+
+/** The agent's GPU processes with their container and stack. null passes through (not available). */
+export async function resolveGpuProcesses(engineId: number, processes: AgentSample['gpu']['processes']): Promise<GpuProcess[] | null> {
+  if (processes == null) return null;
+  let refs: Map<string, ContainerRef> = new Map();
+  try { refs = await containerRefs(engineId); } catch (err) {
+    logger.debug({ engineId, err: err instanceof Error ? err.message : String(err) }, 'GPU processes: container lookup failed');
+  }
+  return processes.map((p) => {
+    const ref = p.containerId ? refs.get(p.containerId.slice(0, 12)) ?? null : null;
+    return {
+      gpuIndex: p.gpuIndex, gpuUuid: p.gpuUuid, pid: p.pid,
+      usedMemoryMb: p.usedMemoryMb, computePercent: p.smPercent,
+      containerName: ref?.containerName ?? (p.containerId ? p.containerId.slice(0, 12) : null),
+      stackId: ref?.stackId ?? null,
+      stackName: ref?.stackName ?? null,
+    };
+  });
+}
+
 function redactSnapshot(snapshot: EngineHostSnapshot): EngineHostSnapshot {
   const { error, agent, gpu } = snapshot;
   return {
@@ -388,6 +434,8 @@ function redactSnapshot(snapshot: EngineHostSnapshot): EngineHostSnapshot {
     },
     gpu: {
       ...gpu,
+      // Whole-host view: a non-admin sees the load, not the names of containers it may not see.
+      processes: gpu.processes?.map((p) => ({ ...p, pid: 0, containerName: null, stackId: null, stackName: null })) ?? gpu.processes,
       message: gpu.status === 'error' ? 'GPU stats unavailable'
         : gpu.status === 'unsupported' ? 'GPU stats not supported on this engine'
           : gpu.message,
@@ -587,19 +635,27 @@ export const engineHostService = {
   },
 
   /** Per-GPU utilisation for the GPU-util watchdog signal. null when no recent reading exists. */
-  async getGpuReadings(engineId: number): Promise<{ at: number; gpus: Array<{ index: string; uuid: string | null; utilGpu: number; utilMem: number }> } | null> {
+  async getGpuReadings(engineId: number): Promise<{
+    at: number;
+    gpus: Array<{ index: string; uuid: string | null; utilGpu: number; utilMem: number }>;
+    processes: Array<{ gpuIndex: string | null; gpuUuid: string | null; stackId: number | null; computePercent: number | null }> | null;
+  } | null> {
     const toReading = (live: GpuLiveStat[]) => live.map((g) => ({
       index: g.index, uuid: g.uuid ?? null, utilGpu: g.utilizationGpuPercent, utilMem: g.utilizationMemoryPercent,
     }));
     const type = await engineFactsService.engineType(engineId);
     if (type == null) return null;
+    const latest = hostAgentService.getLatestSample(engineId);
+    const fresh = latest && Date.now() - latest.receivedAt < gpuReadingFreshMs() ? latest : null;
+    // Per-process view only from the host agent (host PID namespace), whatever gives the GPU-wide numbers.
+    const resolved = fresh ? await resolveGpuProcesses(engineId, fresh.sample.gpu.processes) : null;
+    const processes = resolved?.map((p) => ({ gpuIndex: p.gpuIndex, gpuUuid: p.gpuUuid, stackId: p.stackId, computePercent: p.computePercent })) ?? null;
     if (type === 'local') {
       const q = await queryLocalGpus(1500);
-      if (q.available && q.live.length > 0) return { at: q.at, gpus: toReading(q.live) };
+      if (q.available && q.live.length > 0) return { at: q.at, gpus: toReading(q.live), processes };
     }
-    const latest = hostAgentService.getLatestSample(engineId);
-    if (latest && Date.now() - latest.receivedAt < gpuReadingFreshMs() && latest.sample.gpu.live.length > 0) {
-      return { at: latest.receivedAt, gpus: toReading(latest.sample.gpu.live) };
+    if (fresh && fresh.sample.gpu.live.length > 0) {
+      return { at: fresh.receivedAt, gpus: toReading(fresh.sample.gpu.live), processes };
     }
     return null;
   },

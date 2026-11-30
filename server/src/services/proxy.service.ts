@@ -1,5 +1,6 @@
 import { db } from '../db';
-import type { ProxyHost, ProxyHostRoute, RedirectionHost, StreamHost, DeadHost, AccessList, Certificate, CustomPage } from '@oblihub/shared';
+import type { ProxyHost, ProxyHostRoute, RedirectionHost, StreamHost, DeadHost, AccessList, Certificate, CustomPage, TlsProfile, TlsProtocol, SecurityHeaders } from '@oblihub/shared';
+import { validateTlsFields, validateSecurityHeaders } from '@oblihub/shared';
 import { logger } from '../utils/logger';
 
 // ── Helpers ──
@@ -85,6 +86,28 @@ async function setRoutesForHost(proxyHostId: number, routes: Partial<ProxyHostRo
   })));
 }
 
+/**
+ * TLS profile + security header columns. Validated by the controller before reaching here; the
+ * shared validators run again so a direct service call can't store an unusable custom profile.
+ * `full` (create) writes every column; otherwise only the fields present in `data`.
+ */
+function tlsColumns(data: Partial<ProxyHost>, full: boolean): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const touchesTls = data.tlsProfile !== undefined || data.tlsProtocols !== undefined || data.tlsCiphers !== undefined || data.tlsPreferServerCiphers !== undefined;
+  if (full || touchesTls) {
+    const v = validateTlsFields(data);
+    out.tls_profile = v.tlsProfile;
+    out.tls_protocols = v.tlsProtocols ? JSON.stringify(v.tlsProtocols) : null;
+    out.tls_ciphers = v.tlsCiphers;
+    out.tls_prefer_server_ciphers = v.tlsPreferServerCiphers;
+  }
+  if (full || data.securityHeaders !== undefined) {
+    const h = validateSecurityHeaders(data.securityHeaders ?? null);
+    out.security_headers = h ? JSON.stringify(h) : null;
+  }
+  return out;
+}
+
 function proxyRow(row: Record<string, unknown>, cert?: Certificate | null, accessListIds: number[] = [], routes: ProxyHostRoute[] = [], honeypotPaths: { id: number; path: string; enabled: boolean }[] = []): ProxyHost {
   return {
     id: row.id as number,
@@ -115,6 +138,11 @@ function proxyRow(row: Record<string, unknown>, cert?: Certificate | null, acces
     gzipEnabled: (row.gzip_enabled as boolean) || false,
     corsEnabled: (row.cors_enabled as boolean) || false,
     customResponseHeaders: (row.custom_response_headers as { name: string; value: string; action: 'add' | 'remove' }[]) || null,
+    tlsProfile: ((row.tls_profile as TlsProfile) || 'modern'),
+    tlsProtocols: (row.tls_protocols as TlsProtocol[] | null) ?? null,
+    tlsCiphers: (row.tls_ciphers as string) || null,
+    tlsPreferServerCiphers: (row.tls_prefer_server_ciphers as boolean | null) ?? null,
+    securityHeaders: (row.security_headers as SecurityHeaders | null) ?? null,
     errorPageId: (row.error_page_id as number) || null,
     wakeContainerId: (row.wake_container_id as number) || null,
     wakeExtraContainerIds: ((): number[] => {
@@ -310,6 +338,7 @@ export const proxyHostService = {
       gzip_enabled: data.gzipEnabled || false,
       cors_enabled: data.corsEnabled || false,
       custom_response_headers: data.customResponseHeaders ? JSON.stringify(data.customResponseHeaders) : null,
+      ...tlsColumns(data, true),
       error_page_id: data.errorPageId || null,
       wake_container_id: data.wakeContainerId || null,
       wake_extra_container_ids: JSON.stringify(data.wakeExtraContainerIds || []),
@@ -332,7 +361,7 @@ export const proxyHostService = {
   },
 
   async update(id: number, data: Partial<ProxyHost>): Promise<ProxyHost | null> {
-    const update: Record<string, unknown> = { updated_at: new Date() };
+    const update: Record<string, unknown> = { updated_at: new Date(), ...tlsColumns(data, false) };
     if (data.domainNames !== undefined) update.domain_names = JSON.stringify(data.domainNames);
     if (data.forwardScheme !== undefined) update.forward_scheme = data.forwardScheme;
     if (data.forwardHost !== undefined) update.forward_host = data.forwardHost;

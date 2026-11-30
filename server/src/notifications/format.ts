@@ -9,9 +9,16 @@ const ICONS: Record<string, string> = {
   test: '\uD83D\uDD14',
 };
 
+/** Host of the instance URL, to tell several instances apart in a title. */
+function instanceHost(payload: NotificationPayload): string | null {
+  if (!payload.instanceUrl) return null;
+  try { return new URL(payload.instanceUrl).host; } catch { return null; }
+}
+
 export function formatTitle(payload: NotificationPayload): string {
   const icon = ICONS[payload.eventType] || '\uD83D\uDCE6';
-  const app = payload.appName || 'Oblihub';
+  const host = instanceHost(payload);
+  const app = `${payload.appName || 'Oblihub'}${host ? ` (${host})` : ''}`;
   if (payload.eventType === 'test') return `${icon} ${app} — Test notification`;
   const target = payload.containerName || payload.stackName;
   const labels: Record<string, string> = {
@@ -26,6 +33,7 @@ export function formatTitle(payload: NotificationPayload): string {
 
 export function formatBody(payload: NotificationPayload): string {
   const lines: string[] = [];
+  if (payload.instanceUrl) lines.push(`Instance: ${payload.instanceUrl}`);
   if (payload.containerName) lines.push(`Container: ${payload.containerName}`);
   if (payload.stackName) lines.push(`Stack: ${payload.stackName}`);
   if (payload.image) lines.push(`Image: ${payload.image}`);

@@ -1,5 +1,6 @@
 import { db } from '../db';
 import { logger } from '../utils/logger';
+import { KEY_ADMIN_ROLE, restrictedKey } from './aiKeys/keyContext';
 
 export interface Permission {
   key: string;
@@ -87,11 +88,19 @@ export const permissionService = {
   },
 
   async getUserPermissions(userRole: string): Promise<string[]> {
+    // The admin creator of a perimeter-bound access key (aiKeys/keyContext): the admin's permissions.
+    if (userRole === KEY_ADMIN_ROLE) {
+      if (!restrictedKey()?.ownerIsAdmin) return [];
+      return (await this.getRoleByName('admin'))?.permissions ?? [];
+    }
     const role = await this.getRoleByName(userRole);
     return role?.permissions || [];
   },
 
   async hasPermission(userRole: string, permissionKey: string): Promise<boolean> {
+    // An admin holds every permission by role (requirePermission bypasses for 'admin'): so does the
+    // admin creator of a perimeter-bound key, inside its perimeter and rights.
+    if (userRole === KEY_ADMIN_ROLE) return !!restrictedKey()?.ownerIsAdmin;
     const perms = await this.getUserPermissions(userRole);
     return perms.includes(permissionKey);
   },

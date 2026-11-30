@@ -4,7 +4,8 @@ import { config } from '../config';
 import { db } from '../db';
 import { dockerService } from './docker.service';
 import { proxyHostService, redirectionService, streamService, deadHostService, accessListService, customPageService } from './proxy.service';
-import type { ProxyHost, RedirectionHost, DeadHost, AccessList } from '@oblihub/shared';
+import type { ProxyHost, RedirectionHost, DeadHost, AccessList, TlsSettings } from '@oblihub/shared';
+import { resolveTlsSettings, securityHeaderLines } from '@oblihub/shared';
 import { logger } from '../utils/logger';
 
 const PROXY_DIR = path.join(config.stacksDir, '_proxy');
@@ -200,15 +201,36 @@ function hstsSnippet(subdomains: boolean): string {
   return `    add_header Strict-Transport-Security "max-age=63072000${sub}" always;`;
 }
 
-function sslBlock(certPath: string, keyPath: string, http2: boolean): string {
+/** `nginx -t` refused the generated configuration. `output` is nginx's message. */
+export class NginxConfigError extends Error {
+  constructor(public output: string) {
+    super(`nginx refused the configuration: ${output.replace(/\s+/g, ' ').trim().slice(0, 800)}`);
+  }
+}
+
+/**
+ * `tls` comes from the host's TLS profile (shared resolveTlsSettings); the default is the former
+ * fixed Modern settings. These three directives are emitted ONLY here: an "Advanced config" copy
+ * would make nginx refuse the server block, so the controller rejects one (advancedConfigConflicts).
+ */
+function sslBlock(certPath: string, keyPath: string, http2: boolean, tls: TlsSettings = resolveTlsSettings({})): string {
   const h2 = http2 ? '\n    http2 on;' : '';
+  // The cipher list is validated against [A-Za-z0-9!+@:._=-] before it is stored; the quotes keep
+  // nginx from reading anything after it as another argument.
+  const ciphers = tls.protocols.includes('TLSv1.2') && tls.ciphers ? `\n    ssl_ciphers '${tls.ciphers.replace(/'/g, '')}';` : '';
   return `    listen 443 ssl;
     listen [::]:443 ssl;${h2}
     ssl_certificate ${certPath};
     ssl_certificate_key ${keyPath};
-    ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384';
-    ssl_prefer_server_ciphers off;`;
+    ssl_protocols ${tls.protocols.join(' ')};${ciphers}
+    ssl_prefer_server_ciphers ${tls.preferServerCiphers ? 'on' : 'off'};`;
+}
+
+/** Security headers at server scope, next to HSTS and the custom headers (same inheritance rule). */
+function securityHeadersSnippet(host: ProxyHost): string {
+  return securityHeaderLines(host.securityHeaders)
+    .map(([name, value]) => `    add_header ${name} "${sanitizeForNginx(value)}" always;`)
+    .join('\n');
 }
 
 /**
@@ -389,6 +411,7 @@ function generateProxyHostConfig(host: ProxyHost, accessLists: AccessList[] = []
       `/etc/nginx/certs/${fullchainBasename}`,
       `/etc/nginx/certs/${keyBasename}`,
       host.http2Support,
+      resolveTlsSettings(host),
     ) + '\n';
   }
 
@@ -625,6 +648,9 @@ function generateProxyHostConfig(host: ProxyHost, accessLists: AccessList[] = []
     conf += rateLimitDirective(host.id, host.rateLimitBurst || 10) + '\n\n';
   }
 
+  const secHeaders = securityHeadersSnippet(host);
+  if (secHeaders) conf += secHeaders + '\n\n';
+
   if (host.customResponseHeaders?.length) {
     conf += customHeadersSnippet(host.customResponseHeaders) + '\n\n';
   }
@@ -808,6 +834,7 @@ function generateProxyHostConfig(host: ProxyHost, accessLists: AccessList[] = []
       const bufOff = (route.proxyBuffering ?? host.proxyBuffering) === false;
       if (bufOff) {
         conf += `        proxy_buffering off;\n`;
+        conf += `        proxy_request_buffering off;\n`;
       }
       const rConnect = host.proxyConnectTimeout || 60;
       const rSend = host.proxySendTimeout || 60;
@@ -884,7 +911,10 @@ function generateProxyHostConfig(host: ProxyHost, accessLists: AccessList[] = []
   }
 
   if (host.proxyBuffering === false) {
+    // Both directions: responses streamed to the client, uploads streamed to the upstream
+    // (large transfers are no longer spooled to a temp file first).
     conf += `        proxy_buffering off;\n`;
+    conf += `        proxy_request_buffering off;\n`;
   }
 
   const connectTimeout = host.proxyConnectTimeout || 60;
@@ -1191,7 +1221,11 @@ export const nginxService = {
   },
 
   /** Write all configs and reload nginx */
-  async regenerateAndReload(): Promise<void> {
+  /**
+   * `validate`: run `nginx -t` on the written files and throw NginxConfigError instead of
+   * reloading when it fails (the caller restores the previous settings and regenerates).
+   */
+  async regenerateAndReload(opts: { validate?: boolean } = {}): Promise<void> {
     ensureDirs();
     // Always refresh the ban_map alongside a full regen — otherwise a fresh regen would lose
     // any ban that came in between full regens.
@@ -1372,6 +1406,12 @@ export const nginxService = {
 
     logger.info({ proxyHosts: allProxyHosts.length, redirections: redirections.length, streams: streams.length }, 'Nginx configs regenerated');
 
+    // nginx keeps the old config on a bad reload, but the bad files stay on disk and the next
+    // restart (host reboot) fails: callers saving operator input test first.
+    if (opts.validate) {
+      const test = await this.testConfig();
+      if (!test.valid) throw new NginxConfigError(test.error || 'nginx -t failed');
+    }
     // Reload nginx container (SIGHUP is safe - nginx keeps old config if new one is invalid)
     await this.reloadProxy();
   },

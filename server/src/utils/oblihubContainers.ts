@@ -53,7 +53,7 @@ export function isOblihubHiddenContainer(info: ContainerIdentity): boolean {
   const labels = labelsOf(info);
   // The label alone would let a tenant hide its own service from priority tiers and caps by adding
   // it in its compose. The names are not reserved either: compose sets any `container_name:`, so
-  // label + name together still match a tenant's `oblihub-oneshot-miner`. Only the missing compose
+  // label + name together still match a tenant's `oblihub-oneshot-worker`. Only the missing compose
   // project separates the real agent / one-shots (dockerode createContainer) from a copy.
   if (hasComposeProject(labels)) return false;
   if (labels[OBLIHUB_INTERNAL_LABEL] !== 'true') return false;
@@ -78,7 +78,7 @@ export function oblihubInfraReason(
 
   const labels = labelsOf(info);
   // A tenant's compose can set `image: me/docker-socket-proxy`, `container_name: oblihub-azauth-x`
-  // and `labels: { oblihub.managed: 'true' }`, which would exempt a miner from the watchdog,
+  // and `labels: { oblihub.managed: 'true' }`, which would exempt an opportunistic stack from the watchdog,
   // compose-mode caps and docker update. The real Azure sidecars (azureAuth.service, dockerode
   // createContainer) and the quick-setup socket proxy (`docker run`) never carry a compose project.
   if (hasComposeProject(labels)) return null;

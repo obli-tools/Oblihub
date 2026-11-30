@@ -13,6 +13,7 @@ import type { CustomPage, TailscaleStatus, DockerEngine } from '@oblihub/shared'
 import { useAuthStore } from '@/store/authStore';
 import type { NotificationChannel } from '@oblihub/shared';
 import toast from 'react-hot-toast';
+import { AiKeysAdminSection } from '@/components/aiKeys/AiKeysAdminSection';
 import { Save, Plus, Trash2, Send, ChevronDown, ChevronRight, Power, PowerOff, X, Globe, RefreshCw, Shield, CheckCircle, Copy, Eye, EyeOff, Network, Server } from 'lucide-react';
 
 // ── Obliguard integration status pill ──
@@ -677,6 +678,7 @@ export function SettingsPage() {
       <NotificationGlobalSection config={config} setConfig={setConfig} onSave={handleSave} saving={saving} />
       <ProxyStatusSection />
       <TailscaleSection />
+      <AiKeysAdminSection />
       <SystemInfoSection />
     </div>
   );

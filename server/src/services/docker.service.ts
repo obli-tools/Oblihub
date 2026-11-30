@@ -1,5 +1,5 @@
 import Docker from 'dockerode';
-import { Readable, Duplex } from 'stream';
+import { Readable, Duplex, Writable } from 'stream';
 import { normalizeDockerPorts, type ContainerPort } from '@oblihub/shared';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -439,6 +439,72 @@ export const dockerService = {
     return stream as unknown as Readable;
   },
 
+  /**
+   * The last lines of a container's logs, NOT followed (the AI key API / MCP): at most `tail` lines
+   * and `maxBytes` bytes (the newest kept). `since`: unix seconds. TTY containers have no stream
+   * header; others are demultiplexed. Timestamps included.
+   */
+  async readContainerLogs(dockerId: string, opts: { tail: number; since?: number; maxBytes: number; engineId: number | null }): Promise<{ text: string; truncated: boolean }> {
+    const docker = await getDockerForEngine(opts.engineId);
+    const container = docker.getContainer(dockerId);
+    const info = await container.inspect();
+    const raw = await container.logs({ follow: false, stdout: true, stderr: true, tail: opts.tail, timestamps: true, ...(opts.since ? { since: opts.since } : {}) }) as unknown as Buffer;
+    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw));
+    let text: string;
+    if (info.Config?.Tty) {
+      text = buf.toString('utf8');
+    } else {
+      const parts: Buffer[] = [];
+      let off = 0;
+      while (off + 8 <= buf.length) {
+        const size = buf.readUInt32BE(off + 4);
+        parts.push(buf.subarray(off + 8, Math.min(buf.length, off + 8 + size)));
+        off += 8 + size;
+      }
+      text = Buffer.concat(parts).toString('utf8');
+    }
+    const bytes = Buffer.byteLength(text);
+    if (bytes <= opts.maxBytes) return { text, truncated: false };
+    const cut = Buffer.from(text).subarray(bytes - opts.maxBytes).toString('utf8');
+    return { text: cut.slice(cut.indexOf('\n') + 1), truncated: true };
+  },
+
+  /**
+   * One command in a running container, not interactive (the AI key console): `cmd` is run by
+   * /bin/sh -c. Output capped at `maxBytes` per stream, killed (stream closed) after `timeoutMs`.
+   */
+  async runExec(dockerId: string, cmd: string, opts: { timeoutMs: number; maxBytes: number; engineId: number | null; user?: string; workdir?: string }): Promise<{ exitCode: number | null; stdout: string; stderr: string; truncated: boolean; timedOut: boolean }> {
+    const docker = await getDockerForEngine(opts.engineId);
+    const exec = await docker.getContainer(dockerId).exec({
+      Cmd: ['/bin/sh', '-c', cmd], AttachStdout: true, AttachStderr: true, AttachStdin: false, Tty: false,
+      ...(opts.user ? { User: opts.user } : {}), ...(opts.workdir ? { WorkingDir: opts.workdir } : {}),
+    });
+    const stream = await exec.start({ hijack: true, stdin: false } as Docker.ExecStartOptions) as unknown as Duplex;
+    const out: Buffer[] = []; const err: Buffer[] = [];
+    let outLen = 0; let errLen = 0; let truncated = false;
+    const sink = (which: 'out' | 'err') => new Writable({
+      write(chunk: Buffer, _enc, cb) {
+        const len = which === 'out' ? outLen : errLen;
+        const room = opts.maxBytes - len;
+        if (room > 0) (which === 'out' ? out : err).push(chunk.subarray(0, room));
+        if (chunk.length > room) truncated = true;
+        if (which === 'out') outLen += chunk.length; else errLen += chunk.length;
+        cb();
+      },
+    });
+    docker.modem.demuxStream(stream, sink('out'), sink('err'));
+    let timedOut = false;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => { timedOut = true; stream.destroy(); resolve(); }, opts.timeoutMs);
+      stream.on('end', () => { clearTimeout(timer); resolve(); });
+      stream.on('close', () => { clearTimeout(timer); resolve(); });
+      stream.on('error', () => { clearTimeout(timer); resolve(); });
+    });
+    let exitCode: number | null = null;
+    try { exitCode = (await exec.inspect()).ExitCode ?? null; } catch { /* daemon gone */ }
+    return { exitCode: timedOut ? null : exitCode, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'), truncated, timedOut };
+  },
+
   /** Create an exec instance for interactive shell */
   async execContainer(dockerId: string, cols: number = 80, rows: number = 24, engineId: number | null = null): Promise<{ exec: Docker.Exec; stream: Duplex; engineId: number | null }> {
     const docker = engineId == null ? getDocker() : await getDockerForEngine(engineId);
@@ -692,16 +758,18 @@ export const dockerService = {
   },
 
   /** Create a volume */
-  async createVolume(opts: { name: string; driver?: string; labels?: Record<string, string>; driverOpts?: Record<string, string> }, engineId: number | null = null): Promise<Docker.VolumeCreateResponse> {
+  async createVolume(opts: { name: string; driver?: string; labels?: Record<string, string>; driverOpts?: Record<string, string> }, engineId: number | null = null): Promise<Docker.VolumeInspectInfo> {
     const docker = engineId == null ? getDocker() : await getDockerForEngine(engineId);
-    const volume = await docker.createVolume({
+    await docker.createVolume({
       Name: opts.name,
       Driver: opts.driver || 'local',
       Labels: opts.labels || {},
       DriverOpts: opts.driverOpts || {},
     });
     logger.info({ name: opts.name, engineId }, 'Volume created');
-    return volume;
+    // dockerode resolves createVolume with a Volume handle (it holds the modem and its connection options),
+    // not Docker's answer: never hand that to a caller, the controller serializes the result to the client.
+    return docker.getVolume(opts.name).inspect();
   },
 
   /** Remove a volume */

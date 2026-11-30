@@ -1,7 +1,7 @@
 import { logger } from '../utils/logger';
 import { db } from '../db';
 import { withTimeout } from '../utils/withTimeout';
-import { markCriticalBusy } from '../state/criticalActivity.state';
+import { DEFAULT_ARM_SECONDS, markCriticalBusy, setCriticalGates } from '../state/criticalActivity.state';
 import { dockerService } from '../services/docker.service';
 import { engineHostService } from '../services/engineHost.service';
 import { getYieldedStackIds } from './PriorityWatchdogWorker';
@@ -37,9 +37,19 @@ export interface GpuReading {
   utilMem: number;
 }
 
+/** A process on a GPU and the stack it belongs to (host agent). */
+export interface GpuProcessReading {
+  gpuIndex: string | null;
+  gpuUuid: string | null;
+  stackId: number | null;
+  computePercent: number | null;
+}
+
 export interface GpuReadings {
   at: number;
   gpus: GpuReading[];
+  /** null: no per-process view (no fresh agent sample): the GPU-wide logic below applies. */
+  processes?: GpuProcessReading[] | null;
 }
 
 /** A Critical stack whose GPU activity counts as busy. `visible` null = every GPU of its engine, empty = none. */
@@ -123,13 +133,13 @@ function utilOf(gpu: GpuReading): number {
  * True when the load on `gpu` may come from a running Opportunistic stack that yields to this
  * Critical stack: same engine, it can see that GPU, and the watchdog has not yielded it.
  *
- * WHY: on a shared GPU the miner's own load looked like Critical activity. The watchdog then yielded
- * the miner, the load vanished, the miner resumed, the load came back — a yield/resume flapping loop.
- * Without per-process attribution the load is ambiguous, so gpu-util can now only KEEP a miner
+ * WHY: on a shared GPU the opportunistic stack's own load looked like Critical activity. The watchdog then
+ * yielded it, the load vanished, it resumed, the load came back — a yield/resume flapping loop.
+ * Without per-process attribution the load is ambiguous, so gpu-util can now only KEEP an opportunistic stack
  * yielded (once it is yielded its load is gone and what remains is the Critical stack's); the first
  * yield has to come from nginx traffic or the busy webhook.
  *
- * A miner whose containers cannot reach any GPU (a CPU-only one) creates no GPU load, so it cannot
+ * An opportunistic stack whose containers cannot reach any GPU (a CPU-only one) creates no GPU load, so it cannot
  * cause that loop: refreshBindings gives it an empty `visible` set, so gpu-util can yield it first.
  */
 export function isAmbiguous(
@@ -144,6 +154,40 @@ export function isAmbiguous(
     && !yielded.has(o.stackId));
 }
 
+function onGpu(p: GpuProcessReading, gpu: GpuReading): boolean {
+  if (p.gpuIndex != null && p.gpuIndex === gpu.index) return true;
+  return p.gpuUuid != null && gpu.uuid != null && p.gpuUuid.toLowerCase() === gpu.uuid.toLowerCase();
+}
+
+/**
+ * Busy GPU, per-process view (host agent). WHY: GPU-wide utilisation cannot tell whose load it is,
+ * so a Critical stack looked busy because of another stack's job on a GPU it can see, and a shared
+ * GPU had to wait for traffic to yield first. With the processes:
+ *   - the Critical stack has no process on that GPU → not its load (no hit);
+ *   - the driver reports per-process compute → hit when the stack's own processes exceed the threshold;
+ *   - no per-process compute → hit unless a running Opportunistic stack yielding to it also has a
+ *     process there (then still ambiguous, as before).
+ */
+export function attributedHit(
+  binding: CriticalGpuBinding,
+  gpu: GpuReading,
+  processes: GpuProcessReading[],
+  opps: OpportunisticGpuBinding[],
+  yielded: Set<number>,
+  threshold = UTIL_THRESHOLD_PERCENT,
+): 'hit' | 'ambiguous' | 'none' {
+  const here = processes.filter((p) => onGpu(p, gpu));
+  const mine = here.filter((p) => p.stackId === binding.stackId);
+  if (mine.length === 0) return 'none';
+  if (here.some((p) => p.computePercent != null)) {
+    const sum = mine.reduce((a, p) => a + (p.computePercent ?? 0), 0);
+    return sum > threshold ? 'hit' : 'none';
+  }
+  const oppHere = here.some((p) => p.stackId != null && opps.some((o) =>
+    o.stackId === p.stackId && o.yieldsTo.has(binding.stackId) && !yielded.has(o.stackId)));
+  return oppHere ? 'ambiguous' : 'hit';
+}
+
 /** hit: a GPU the Critical stack can see is busy and not ambiguous. suppressed: a busy GPU was ignored as ambiguous. */
 export function bindingHits(
   binding: CriticalGpuBinding,
@@ -156,6 +200,13 @@ export function bindingHits(
   for (const gpu of readings.gpus) {
     if (!sees(binding.visible, gpu)) continue;
     if (!(utilOf(gpu) > threshold)) continue;
+    if (readings.processes != null) {
+      // Per-process view: the load counts only when it is this stack's own.
+      const r = attributedHit(binding, gpu, readings.processes, opps, yielded, threshold);
+      if (r === 'hit') return { hit: true, suppressed: false };
+      if (r === 'ambiguous') suppressed = true;
+      continue;
+    }
     if (isAmbiguous(binding, gpu, opps, yielded)) {
       suppressed = true;
       continue;
@@ -203,7 +254,7 @@ function gpuIdList(ids: string[]): Set<string> | null {
  * WHY the granted set and not the stack's stored visibleGpuIds: the stored restriction is often not
  * in effect — stored but not applied on a non-managed stack, skipped by the renderer when the compose
  * requests no GPU (a CUDA image on a default-runtime nvidia daemon still gets every GPU), or waiting
- * for a recreate. Trusting it let a miner's own load on an "invisible" GPU look like Critical
+ * for a recreate. Trusting it let an opportunistic stack's own load on an "invisible" GPU look like Critical
  * activity, the very flapping loop isAmbiguous guards against.
  *
  * Doubtful cases widen the answer (null, then "can"): a too-narrow set brings that loop back, a
@@ -292,9 +343,9 @@ function probeGpuUse(engineId: number, dockerId: string, now: number): Promise<v
  * a probe not answered or failed, or one container granted every GPU.
  *
  * WHY not the stored visibleGpuIds: null there also means "no restriction" for a stack whose compose
- * asks for no GPU at all (Oblihub never grants one), so a CPU-only miner made every busy GPU of
+ * asks for no GPU at all (Oblihub never grants one), so a CPU-only opportunistic stack made every busy GPU of
  * its Critical stack ambiguous; and a stored restriction is not always applied (see containerGpuSet),
- * so a miner still loading a GPU outside it was taken for Critical activity.
+ * so an opportunistic stack still loading a GPU outside it was taken for Critical activity.
  */
 async function classifyGpuUse(opps: Array<{ stackId: number; engineId: number }>): Promise<Map<number, Set<string> | null>> {
   if (opps.length === 0) {
@@ -360,7 +411,7 @@ async function refreshBindings(): Promise<void> {
     .whereNotNull('resource_limits')
     .select('id', 'engine_id', 'resource_limits') as Array<{ id: number; engine_id: number | null; resource_limits: unknown }>;
 
-  const criticals: Array<CriticalGpuBinding & { signal: YieldSignalSource | null }> = [];
+  const criticals: Array<CriticalGpuBinding & { signal: YieldSignalSource | null; armSeconds: number | null }> = [];
   // No `visible` here: an Opportunistic stack's GPUs come from its containers (classifyGpuUse).
   const opps: Array<Omit<OpportunisticGpuBinding, 'visible'> & { signal: YieldSignalSource | null }> = [];
   for (const row of rows) {
@@ -378,8 +429,8 @@ async function refreshBindings(): Promise<void> {
     const signal = limits.yieldSignalSource ?? null;
     if (limits.priority === 'critical') {
       // The Critical side keeps its stored ids: narrower than what it was granted only makes it look
-      // less busy (a missed yield), never a miner's load taken for its own.
-      criticals.push({ stackId: row.id, engineId: row.engine_id, visible: toVisibleSet(limits.visibleGpuIds), signal });
+      // less busy (a missed yield), never an opportunistic stack's load taken for its own.
+      criticals.push({ stackId: row.id, engineId: row.engine_id, visible: toVisibleSet(limits.visibleGpuIds), signal, armSeconds: limits.yieldArmSeconds ?? null });
     } else if (limits.yieldsToStackIds && limits.yieldsToStackIds.length > 0) {
       opps.push({
         stackId: row.id,
@@ -391,9 +442,19 @@ async function refreshBindings(): Promise<void> {
   }
 
   // WHY both: the old Resources tab stored the signal choice on the Opportunistic stack, while the
-  // poller only read it from the Critical one — so 'gpu-util' picked on a miner silently did nothing.
+  // poller only read it from the Critical one — so 'gpu-util' picked on an opportunistic stack silently did nothing.
   const gpuActive = (c: { stackId: number; signal: YieldSignalSource | null }) =>
-    c.signal === 'gpu-util' || opps.some((o) => o.yieldsTo.has(c.stackId) && o.signal === 'gpu-util');
+    c.signal === 'gpu-util' || c.signal === 'nginx-and-gpu' || opps.some((o) => o.yieldsTo.has(c.stackId) && o.signal === 'gpu-util');
+
+  // How each Critical stack's sources combine (criticalActivity.state): nginx-and-gpu = GPU work
+  // that follows proxied traffic; every other stack keeps "any source counts".
+  const gates = new Map<number, { requireTrafficAndGpu: boolean; armMs: number }>();
+  for (const c of criticals) {
+    if (c.signal !== 'nginx-and-gpu') continue;
+    const arm = c.armSeconds != null && c.armSeconds > 0 ? c.armSeconds : DEFAULT_ARM_SECONDS;
+    gates.set(c.stackId, { requireTrafficAndGpu: true, armMs: arm * 1000 });
+  }
+  setCriticalGates(gates);
 
   // Every yielding stack is classified, not only those of gpu-util Critical stacks, so that
   // getGpuLessStackIds also answers before gpu-util is switched on (the Resources tab's shared-GPU hint).
@@ -448,7 +509,7 @@ async function pollOnce(): Promise<void> {
     for (const b of engineBindings) {
       const r = bindingHits(b, readings, opps, yielded);
       if (r.hit) {
-        markCriticalBusy(b.stackId, now);
+        markCriticalBusy(b.stackId, now, 'gpu');
       } else if (r.suppressed) {
         const last = suppressedLoggedAt.get(b.stackId) ?? 0;
         if (now - last >= SUPPRESSED_LOG_INTERVAL_MS) {

@@ -9,9 +9,18 @@ import { notificationService } from './notification.service';
 import { logger } from '../utils/logger';
 import type { Server as SocketIOServer } from 'socket.io';
 import { SOCKET_EVENTS } from '@oblihub/shared';
+import { emitScoped } from '../socket';
 import type { UpdateHistoryEntry, UpdateStatus } from '@oblihub/shared';
 
 let _io: SocketIOServer | null = null;
+
+/**
+ * Update events name the stack, its images and the pull output: only the sockets allowed to see
+ * that container / stack receive them (socket.ts emitScoped), never every signed-in socket.
+ */
+function emitUpdate(event: string, payload: { stackId?: number | null; containerId?: number | null } & Record<string, unknown>): void {
+  emitScoped(event, payload, { stackId: payload.stackId ?? null, containerId: payload.containerId ?? null });
+}
 
 /**
  * Status message of a container whose engine was deleted (engine_id NULL). Rows orphaned by engine
@@ -129,7 +138,7 @@ export const updateService = {
         );
 
         if (_io) {
-          _io.emit(SOCKET_EVENTS.CONTAINER_STATUS_CHANGED, {
+          emitUpdate(SOCKET_EVENTS.CONTAINER_STATUS_CHANGED, {
             containerId: container.id,
             stackId,
             status: newStatus,
@@ -166,7 +175,7 @@ export const updateService = {
     await stackService.markChecked(stackId);
 
     if (_io) {
-      _io.emit(SOCKET_EVENTS.STACK_STATUS_CHANGED, { stackId });
+      emitUpdate(SOCKET_EVENTS.STACK_STATUS_CHANGED, { stackId });
     }
 
     // Auto-update: per-stack toggle OR global toggle
@@ -263,7 +272,7 @@ export const updateService = {
       logger.warn({ containerId, containerName: container.containerName }, 'Engine deleted — update skipped');
       await stackService.updateContainerStatus(containerId, 'error', null, null, ORPHAN_MESSAGE);
       if (_io) {
-        _io.emit(SOCKET_EVENTS.UPDATE_COMPLETE, {
+        emitUpdate(SOCKET_EVENTS.UPDATE_COMPLETE, {
           stackId, containerId, success: false, error: ORPHAN_MESSAGE,
         });
       }
@@ -291,7 +300,7 @@ export const updateService = {
       // Update status
       await stackService.updateContainerStatus(containerId, 'updating');
       if (_io) {
-        _io.emit(SOCKET_EVENTS.UPDATE_PROGRESS, {
+        emitUpdate(SOCKET_EVENTS.UPDATE_PROGRESS, {
           stackId, containerId, phase: 'pulling',
           message: `Pulling ${container.image}:${container.imageTag}...`,
         });
@@ -305,7 +314,7 @@ export const updateService = {
         logger.info({ containerId, containerName: container.containerName }, 'Self-update detected — using special self-update path');
         await db('update_history').where({ id: historyId }).update({ status: 'recreating' });
         if (_io) {
-          _io.emit(SOCKET_EVENTS.UPDATE_PROGRESS, {
+          emitUpdate(SOCKET_EVENTS.UPDATE_PROGRESS, {
             stackId, containerId, phase: 'self_update',
             message: 'Self-updating Oblihub — the service will restart momentarily...',
           });
@@ -337,7 +346,7 @@ export const updateService = {
         } else {
           chunk = JSON.stringify(ev);
         }
-        _io.emit(SOCKET_EVENTS.UPDATE_LOG, {
+        emitUpdate(SOCKET_EVENTS.UPDATE_LOG, {
           stackId, containerId, containerName: container.containerName, chunk,
         });
       });
@@ -347,17 +356,17 @@ export const updateService = {
       // Update history
       await db('update_history').where({ id: historyId }).update({ status: 'recreating' });
       if (_io) {
-        _io.emit(SOCKET_EVENTS.UPDATE_PROGRESS, {
+        emitUpdate(SOCKET_EVENTS.UPDATE_PROGRESS, {
           stackId, containerId, phase: 'recreating',
           message: `Recreating ${container.containerName}...`,
         });
-        _io.emit(SOCKET_EVENTS.UPDATE_LOG, {
+        emitUpdate(SOCKET_EVENTS.UPDATE_LOG, {
           stackId, containerId, containerName: container.containerName,
           chunk: `Recreating ${container.containerName}...`,
         });
       }
 
-      // 2. Recreate container. An update must not wake a sleeping container, nor restart a miner the
+      // 2. Recreate container. An update must not wake a sleeping container, nor restart an opportunistic stack the
       // priority watchdog stopped while its Critical stack is busy: the new container keeps the old
       // one's state in those cases.
       const yieldStackId = stackId ?? container.stackId;
@@ -386,7 +395,7 @@ export const updateService = {
       });
 
       if (_io) {
-        _io.emit(SOCKET_EVENTS.UPDATE_COMPLETE, {
+        emitUpdate(SOCKET_EVENTS.UPDATE_COMPLETE, {
           stackId, containerId, success: true,
         });
       }
@@ -422,7 +431,7 @@ export const updateService = {
       await stackService.updateContainerStatus(containerId, 'error', null, null, errorMsg);
 
       if (_io) {
-        _io.emit(SOCKET_EVENTS.UPDATE_COMPLETE, {
+        emitUpdate(SOCKET_EVENTS.UPDATE_COMPLETE, {
           stackId, containerId, success: false, error: errorMsg,
         });
       }

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { AiKeyApprovalToasts } from '@/components/aiKeys/AiKeyApprovalToasts';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { Toaster } from 'react-hot-toast';
 import { useAuthStore } from '@/store/authStore';
@@ -36,6 +37,8 @@ import { EnginesPage } from '@/pages/EnginesPage';
 import { RolesPage } from '@/pages/RolesPage';
 import { TeamsPage } from '@/pages/TeamsPage';
 import { ResourcesDashboardPage } from '@/pages/ResourcesDashboardPage';
+import { OAuthAuthorizePage } from '@/pages/OAuthAuthorizePage';
+import { pendingOAuthReturn } from '@/utils/oauthReturn';
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { user, isInitialized } = useAuthStore();
@@ -47,6 +50,9 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
     );
   }
   if (!user) return <Navigate to="/login" replace />;
+  // Signed in from the consent page of a Claude connector: back to it (utils/oauthReturn).
+  const oauthReturn = pendingOAuthReturn();
+  if (oauthReturn) return <Navigate to={oauthReturn} replace />;
   return <>{children}</>;
 }
 
@@ -68,6 +74,7 @@ function AppLayout({ children }: { children: React.ReactNode }) {
   // Layout — topbar full-width, sidebar below it.
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-bg-primary">
+      <AiKeyApprovalToasts />
       <Header />
       <div className="flex flex-1 overflow-hidden">
         <Sidebar allowStack={allowStack} allowNginx={allowNginx} />
@@ -99,6 +106,7 @@ export default function App() {
       />
       <Routes>
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/oauth/authorize" element={<OAuthAuthorizePage />} />
         <Route path="/" element={<ProtectedRoute><AppLayout><DashboardPage /></AppLayout></ProtectedRoute>} />
         <Route path="/stack/:id" element={<ProtectedRoute><AppLayout><StackDetailPage /></AppLayout></ProtectedRoute>} />
         <Route path="/managed-stacks" element={<ProtectedRoute><AppLayout><ManagedStacksPage /></AppLayout></ProtectedRoute>} />

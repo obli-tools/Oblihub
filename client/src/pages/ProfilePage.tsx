@@ -7,6 +7,7 @@ import toast from 'react-hot-toast';
 import { Save, Lock, ExternalLink, Palette } from 'lucide-react';
 import { ThemePicker } from '@/components/ThemePicker';
 import { applyTheme, loadSavedTheme, type AppTheme } from '@/utils/theme';
+import { AiKeysSection } from '@/components/aiKeys/AiKeysSection';
 
 export function ProfilePage() {
   const { user: sessionUser, checkSession } = useAuthStore();
@@ -134,6 +135,8 @@ export function ProfilePage() {
           </a>
         </div>
 
+        <AiKeysSection />
+
       </div>
     );
   }
@@ -177,6 +180,8 @@ export function ProfilePage() {
           <Save size={14} /> {savingProfile ? 'Saving...' : 'Save Profile'}
         </button>
       </form>
+
+      <AiKeysSection />
 
       {/* Appearance */}
       <div className="rounded-xl border border-border bg-bg-secondary p-5 mb-6">

@@ -22,6 +22,7 @@ import automationRoutes from './automation.routes';
 import trafficRoutes from './traffic.routes';
 import bansRoutes from './bans.routes';
 import resourcesRoutes from './resources.routes';
+import aiKeysRoutes from './aiKeys.routes';
 
 const router = Router();
 
@@ -48,5 +49,6 @@ router.use('/teams', teamsRoutes);
 router.use('/engines', enginesRoutes);
 router.use('/tailscale', tailscaleRoutes);
 router.use('/resources', resourcesRoutes);
+router.use('/ai-keys', aiKeysRoutes);
 
 export { router as routes };

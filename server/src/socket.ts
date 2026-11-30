@@ -134,12 +134,19 @@ function stripDockerHeader(buf: Buffer): string {
   return chunks.join('');
 }
 
-async function checkContainerAccess(socket: Socket, dockerId: string): Promise<boolean> {
+/**
+ * Team access to the container AND the RBAC permission of the action (`containers.logs` for the
+ * log stream, `containers.console` for exec), as the HTTP routes require both. The permission used
+ * to be skipped: any member of a team reaching the container could open a root shell in it.
+ */
+async function checkContainerAccess(socket: Socket, dockerId: string, permission: 'containers.logs' | 'containers.console'): Promise<boolean> {
   const { userId, userRole } = socketUser(socket);
   if (!userId) return false;
   if (userRole === 'admin') return true;
   // Find container by dockerId and check team access
   try {
+    const { permissionService } = await import('./services/permission.service');
+    if (!(await permissionService.hasPermission(userRole || 'user', permission))) return false;
     const { db } = await import('./db');
     const container = await db('containers').where({ docker_id: dockerId }).first();
     if (!container) return false;
@@ -154,7 +161,7 @@ function setupLogHandlers(socket: Socket) {
     const { dockerId, tail = 100 } = data;
 
     // Check access
-    if (!await checkContainerAccess(socket, dockerId)) {
+    if (!await checkContainerAccess(socket, dockerId, 'containers.logs')) {
       socket.emit(SOCKET_EVENTS.CONTAINER_LOGS_ERROR, { dockerId, error: 'Access denied' });
       return;
     }
@@ -213,7 +220,7 @@ function setupExecHandlers(socket: Socket) {
     }
 
     // Check access
-    if (!await checkContainerAccess(socket, data.dockerId)) {
+    if (!await checkContainerAccess(socket, data.dockerId, 'containers.console')) {
       socket.emit(SOCKET_EVENTS.CONTAINER_EXEC_ERROR, { dockerId: data.dockerId, error: 'Access denied' });
       return;
     }
@@ -457,6 +464,7 @@ async function revalidateSocket(socket: Socket): Promise<void> {
 export async function revalidateSocketAccess(filter: { userId?: number } = {}): Promise<void> {
   const io = socketServer;
   if (!io) return;
+  scopedAccess.clear();
   try {
     const sockets = [...io.of('/').sockets.values()]
       .filter((s) => filter.userId == null || socketUser(s).userId === filter.userId);
@@ -497,6 +505,75 @@ export function disconnectSessionSockets(sessionId: string): void {
   if (!socketServer) return;
   const sockets = [...socketServer.of('/').sockets.values()].filter((s) => socketUser(s).sessionId === sessionId);
   for (const s of sockets) s.disconnect(true);
+}
+
+// ─── Stack / container scoped events ─────────────────────────────────────────
+//
+// Update events (status, progress, pull log, completion) carry a stack's names, images and pull
+// output: they go only to the sockets whose user may see that stack or container, with the same
+// rule as GET /stacks/:id (admin, or stacks.view + team access to the container / stack). They
+// used to be io.emit'ed to every signed-in socket.
+//
+// The verdict is cached per (user, role, target) for SCOPED_ACCESS_TTL_MS, as a promise: a pull
+// emits hundreds of log lines, and every emit of one socket chains on the same promise, so the
+// lines keep their order. revalidateSocketAccess (team / role / member changes) clears the cache.
+
+const SCOPED_ACCESS_TTL_MS = 10_000;
+const scopedAccess = new Map<string, { at: number; allowed: Promise<boolean> }>();
+
+export interface ScopedTarget { stackId?: number | null; containerId?: number | null }
+
+async function computeScopedAccess(userId: number, role: string, target: ScopedTarget): Promise<boolean> {
+  if (role === 'admin') return true;
+  const { permissionService } = await import('./services/permission.service');
+  if (!(await permissionService.hasPermission(role || 'user', 'stacks.view'))) return false;
+  const { teamService } = await import('./services/team.service');
+  if (target.containerId != null) return teamService.userHasAccess(userId, 'container', target.containerId);
+  if (target.stackId != null) return teamService.userHasAccess(userId, 'stack', target.stackId);
+  return false;
+}
+
+function scopedAccessFor(socket: Socket, target: ScopedTarget): Promise<boolean> {
+  const { userId, userRole } = socketUser(socket);
+  if (!userId) return Promise.resolve(false);
+  const role = userRole || 'user';
+  if (role === 'admin') return Promise.resolve(true);
+  const key = `${userId}|${role}|${target.containerId ?? ''}|${target.stackId ?? ''}`;
+  const now = Date.now();
+  const hit = scopedAccess.get(key);
+  if (hit && now - hit.at < SCOPED_ACCESS_TTL_MS) return hit.allowed;
+  // A failed check refuses this event (fail closed) and is not cached.
+  const allowed = computeScopedAccess(userId, role, target).catch((err) => {
+    logger.warn({ err, userId, target }, 'Scoped socket access check failed');
+    scopedAccess.delete(key);
+    return false;
+  });
+  if (scopedAccess.size > 5_000) scopedAccess.clear();
+  scopedAccess.set(key, { at: now, allowed });
+  return allowed;
+}
+
+/**
+ * Emits `event` to the sockets allowed to see `target` only (see above). A target with neither a
+ * stack nor a container reaches admins only. Never throws.
+ */
+export function emitScoped(event: string, payload: unknown, target: ScopedTarget): void {
+  const io = socketServer;
+  if (!io) return;
+  for (const socket of io.of('/').sockets.values()) {
+    void scopedAccessFor(socket, target).then((ok) => {
+      if (ok && socket.connected) socket.emit(event, payload);
+    });
+  }
+}
+
+/** Emits `event` to every socket of `userId` (AI key approvals: the owner's toast). Never throws. */
+export function emitToUser(userId: number, event: string, payload: unknown): void {
+  const io = socketServer;
+  if (!io) return;
+  for (const socket of io.of('/').sockets.values()) {
+    if (socketUser(socket).userId === userId) socket.emit(event, payload);
+  }
 }
 
 let revalidateSweepRunning = false;

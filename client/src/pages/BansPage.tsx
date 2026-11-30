@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Ban, RefreshCw, Trash2, Plus, Search, Globe, Shield, AlertTriangle } from 'lucide-react';
+import { Ban, RefreshCw, Trash2, Plus, Search, Globe, Shield, AlertTriangle, KeyRound } from 'lucide-react';
 import toast from 'react-hot-toast';
 import type { BannedIp, BanSourceType } from '@oblihub/shared';
 import { bansApi } from '@/api/bans.api';
@@ -91,6 +91,7 @@ export function BansPage() {
           <option value="honeypot-acl">ACL violation</option>
           <option value="manual">Manual</option>
           <option value="obliguard-sync">Obliguard sync</option>
+          <option value="ai-keys">AI access keys</option>
         </select>
         <label className="flex items-center gap-1.5 text-xs text-text-secondary cursor-pointer">
           <input type="checkbox" checked={activeOnly} onChange={e => setActiveOnly(e.target.checked)} />
@@ -212,6 +213,7 @@ function SourceChip({ source }: { source: BanSourceType }) {
     'honeypot-acl':  { icon: Shield,        label: 'ACL',      cls: 'bg-status-pending/10 text-status-pending' },
     'manual':        { icon: Ban,           label: 'Manual',   cls: 'bg-accent/10 text-accent' },
     'obliguard-sync':{ icon: Globe,         label: 'Obliguard',cls: 'bg-text-muted/10 text-text-muted' },
+    'ai-keys':       { icon: KeyRound,      label: 'AI keys',  cls: 'bg-status-down/10 text-status-down' },
   }[source];
   return (
     <span className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded ${cls}`}>

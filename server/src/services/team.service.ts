@@ -1,5 +1,6 @@
 import { db } from '../db';
 import type { Team } from '@oblihub/shared';
+import { restrictedKey, keyTeams } from './aiKeys/keyContext';
 
 export const teamService = {
   async getAll(): Promise<Team[]> {
@@ -137,8 +138,19 @@ export const teamService = {
     return result;
   },
 
-  /** Get teams for a user */
+  /**
+   * Get teams for a user. On a request of an access key bound by a perimeter, the teams of its
+   * creator narrowed to the key's stacks (aiKeys/keyContext keyTeams): every access check built on
+   * them (userHasAccess, filterStacksByTeam, canAccessManagedStack) then stays inside the key.
+   */
   async getTeamsForUser(userId: number): Promise<Team[]> {
+    const key = restrictedKey();
+    if (key && key.userId === userId) return keyTeams(key, () => this.getOwnTeamsForUser(userId));
+    return this.getOwnTeamsForUser(userId);
+  },
+
+  /** The user's own teams, whatever key may be acting. */
+  async getOwnTeamsForUser(userId: number): Promise<Team[]> {
     const teamIds = await db('team_members').where({ user_id: userId }).pluck('team_id');
     if (teamIds.length === 0) return [];
     const teams = await db('teams').whereIn('id', teamIds).orderBy('name');

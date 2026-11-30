@@ -18,6 +18,7 @@ import { PortChips } from '@/components/PortChips';
 import type { Stack, Container, UpdateHistoryEntry, ManagedStack, ProxyHost, ContainerInspectResult, ContainerPort, ResolvedUpstream, UpstreamVia } from '@oblihub/shared';
 import toast from 'react-hot-toast';
 import { apiErrorMessage } from '@/utils/apiError';
+import { containerDotClass, containerDotTitle } from '@/components/ContainerStateDot';
 
 type PanelType = 'logs' | 'console' | 'inspect' | 'sleep';
 
@@ -464,14 +465,13 @@ export function StackDetailPage() {
           {stack.containers.map((c) => (
             <div key={c.id}>
               <div className="px-4 py-3 flex items-center gap-4">
-                <div className={`h-2.5 w-2.5 rounded-full shrink-0 ${
-                  c.status === 'up_to_date' ? 'bg-status-up' :
-                  c.status === 'update_available' ? 'bg-status-pending' :
-                  (c.status as string) === 'stopped' ? 'bg-status-down/50' :
-                  c.status === 'error' ? 'bg-status-down' :
-                  c.status === 'updating' ? 'bg-accent animate-pulse' : 'bg-text-muted'
-                }`} />
-                {c.status === 'stopped' && <span className="text-[10px] text-status-down/70 font-medium">Stopped</span>}
+                <div className={`h-2.5 w-2.5 rounded-full shrink-0 ${containerDotClass(c)}`} title={containerDotTitle(c)} />
+                {c.runtimeState === 'paused'
+                  ? <span className="text-[10px] text-status-pending font-medium">Paused</span>
+                  : (c.runtimeState === 'exited' || c.runtimeState === 'dead' || (!c.runtimeState && c.status === 'stopped'))
+                    && <span className="text-[10px] text-status-down/70 font-medium">Stopped</span>}
+                {c.status === 'update_available' && <span className="text-[10px] text-status-pending font-medium">Update available</span>}
+                {c.status === 'error' && <span className="text-[10px] text-status-down font-medium" title={c.errorMessage ?? undefined}>Check failed</span>}
                 <div className="flex-1 min-w-0">
                   <div className="text-sm font-medium text-text-primary">{c.containerName}</div>
                   <div className="text-xs text-text-muted">{c.image}:{c.imageTag}</div>
@@ -1373,7 +1373,6 @@ function UpdateProgressPanel({ stackId, containerNames }: { stackId: number; con
                   <button
                     onClick={async () => {
                       try {
-                        const { containersApi } = await import('@/api/stacks.api');
                         const r = await containersApi.cancelUpdate(cid);
                         if (!r.cancelled) toast('No update was running.');
                         else toast.success('Cancel signal sent.');

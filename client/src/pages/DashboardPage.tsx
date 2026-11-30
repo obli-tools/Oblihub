@@ -12,6 +12,7 @@ import { EngineFilterBar } from '@/components/EngineFilterBar';
 import { PortChips } from '@/components/PortChips';
 import { SOCKET_EVENTS } from '@oblihub/shared';
 import type { Stack, ManagedStack, ContainerStats } from '@oblihub/shared';
+import { containerDotClass, containerDotTitle } from '@/components/ContainerStateDot';
 import toast from 'react-hot-toast';
 
 function StatusBadge({ status }: { status: string }) {
@@ -61,7 +62,10 @@ function getStackStatus(stack: Stack): string {
   if (stack.containers.some(c => c.status === 'error')) return 'error';
   if (stack.containers.some(c => c.status === 'update_available')) return 'update_available';
   if (stack.containers.some(c => c.status === 'checking')) return 'checking';
-  if (stack.containers.every(c => c.status === 'up_to_date' || c.status === 'excluded')) return 'up_to_date';
+  // Stopped containers are not checked: a stack whose other containers are all up to date is up
+  // to date (e.g. a GPU service stopped on purpose next to running ones), not "Unknown".
+  const checked = stack.containers.filter(c => c.status !== 'stopped');
+  if (checked.every(c => c.status === 'up_to_date' || c.status === 'excluded')) return 'up_to_date';
   return 'unknown';
 }
 
@@ -430,13 +434,7 @@ export function DashboardPage() {
                 })()}
                 <div className="flex flex-wrap gap-1">
                   {stack.containers.map((c) => (
-                    <div key={c.id} className={`h-2 w-2 rounded-full ${
-                      c.status === 'up_to_date' ? 'bg-status-up' :
-                      c.status === 'update_available' ? 'bg-status-pending' :
-                      (c.status as string) === 'stopped' ? 'bg-status-down/50' :
-                      c.status === 'error' ? 'bg-status-down' :
-                      c.status === 'updating' ? 'bg-accent' : 'bg-text-muted'
-                    }`} title={`${c.containerName}: ${c.status}`} />
+                    <div key={c.id} className={`h-2 w-2 rounded-full ${containerDotClass(c)}`} title={containerDotTitle(c)} />
                   ))}
                 </div>
                 {stackStats[stack.id] && (

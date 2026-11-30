@@ -3,14 +3,48 @@ import { db } from '../db';
 import { proxyHostService, redirectionService, streamService, deadHostService, certificateService, accessListService, customPageService } from '../services/proxy.service';
 import { stackService } from '../services/stack.service';
 import { dockerService } from '../services/docker.service';
-import { nginxService } from '../services/nginx.service';
+import { nginxService, NginxConfigError } from '../services/nginx.service';
 import { letsEncryptService } from '../services/certificate.service';
 import { config } from '../config';
 import { AppError } from '../middleware/errorHandler';
 import { logger } from '../utils/logger';
 import { teamService } from '../services/team.service';
 import { proxyUpstreamService, ORPHAN_MSG } from '../services/proxyUpstream.service';
-import type { ResolvedUpstream } from '@oblihub/shared';
+import type { ResolvedUpstream, ProxyHost } from '@oblihub/shared';
+import { validateTlsFields, validateSecurityHeaders, advancedConfigConflicts } from '@oblihub/shared';
+
+/**
+ * TLS profile, security headers and "Advanced config" duplicates, checked on the host as it will be
+ * after the save (`before` merged with the body). Refused with a 400 naming the field to use.
+ */
+async function assertProxyHostSettings(body: Partial<ProxyHost>, before: ProxyHost | null): Promise<void> {
+  const merged = { ...(before ?? {}), ...body } as Partial<ProxyHost>;
+  try {
+    validateTlsFields(merged);
+    validateSecurityHeaders(merged.securityHeaders ?? null);
+  } catch (err) {
+    throw new AppError(400, err instanceof Error ? err.message : 'Invalid TLS settings');
+  }
+  const conflicts = advancedConfigConflicts({
+    advancedConfig: merged.advancedConfig ?? null,
+    hasCertificate: !!merged.certificateId,
+    clientMaxBodySize: merged.clientMaxBodySize ?? null,
+    rateLimitRps: merged.rateLimitRps ?? null,
+    gzipEnabled: !!merged.gzipEnabled,
+    hstsEnabled: !!merged.hstsEnabled,
+    securityHeaders: merged.securityHeaders ?? null,
+    customResponseHeaders: merged.customResponseHeaders ?? null,
+  }).filter((c) => c.severity === 'error');
+  if (conflicts.length > 0) {
+    throw new AppError(400, `Advanced config duplicates generated directives: ${conflicts.map((c) => c.message).join('; ')}`);
+  }
+}
+
+/** Fields of a host to send back to update() to undo a save nginx refused. */
+function restorableFields(h: ProxyHost): Partial<ProxyHost> {
+  const { id: _id, createdAt: _c, updatedAt: _u, certificate: _cert, honeypotPaths: _hp, ...rest } = h;
+  return rest;
+}
 
 export const proxyController = {
   // ── Proxy Hosts ──
@@ -32,8 +66,17 @@ export const proxyController = {
 
   async createProxyHost(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
+      await assertProxyHostSettings(req.body, null);
       const host = await proxyHostService.create(req.body);
-      await nginxService.regenerateAndReload();
+      try {
+        await nginxService.regenerateAndReload({ validate: true });
+      } catch (err) {
+        if (!(err instanceof NginxConfigError)) throw err;
+        // Nothing reloaded: drop the host and rewrite the files nginx last accepted.
+        await proxyHostService.delete(host.id);
+        await nginxService.regenerateAndReload();
+        throw new AppError(400, err.message);
+      }
       // Re-evaluate which managed stack services need the shared `proxy` network — a new
       // forward_host may now match a compose service that wasn't proxied before.
       void proxyController._refreshProxyNetworks();
@@ -65,9 +108,20 @@ export const proxyController = {
       const id = parseInt(req.params.id, 10);
       // Snapshot the pre-update provider so we can detect a change and refresh both sides.
       const before = await proxyHostService.getById(id);
+      if (!before) throw new AppError(404, 'Proxy host not found');
+      await assertProxyHostSettings(req.body, before);
       const host = await proxyHostService.update(id, req.body);
       if (!host) throw new AppError(404, 'Proxy host not found');
-      await nginxService.regenerateAndReload();
+      try {
+        await nginxService.regenerateAndReload({ validate: true });
+      } catch (err) {
+        if (!(err instanceof NginxConfigError)) throw err;
+        // nginx -t refused it (e.g. a cipher name this OpenSSL doesn't know): nothing was reloaded.
+        // Put the previous settings back so the files on disk stay loadable at the next restart.
+        await proxyHostService.update(id, restorableFields(before));
+        await nginxService.regenerateAndReload();
+        throw new AppError(400, err.message);
+      }
       // forward_host may have changed → re-evaluate proxy network membership.
       void proxyController._refreshProxyNetworks();
       // Refresh Azure sidecar whitelist for both the old and new provider (may be the same).

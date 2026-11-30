@@ -481,4 +481,69 @@ export const obligateService = {
       logger.warn({ err: err instanceof Error ? err.message : String(err) }, 'Obligate self-info announce error');
     }
   },
+  /**
+   * Second factor of an og_ account, checked by Obligate (POST /api/oauth/verify-totp): the code of
+   * the user's Obligate TOTP. `consume:true`: Obligate accepts the code only if its step is newer
+   * than every step already used for this user (its sign-in included), then records it, so a code
+   * serves once anywhere. Returns 'valid' (+ the user's MFA epoch), 'invalid', or 'unavailable'
+   * (Obligate off / unreachable / non-2xx / unreadable, or a 'valid' without a step: fail closed).
+   * Only 'valid' ever passes.
+   */
+  async checkTotp(obligateUserId: number, code: string): Promise<{ result: 'valid' | 'invalid' | 'unavailable'; mfaEpoch: number | null }> {
+    const unavailable = { result: 'unavailable' as const, mfaEpoch: null };
+    const raw = await appConfigService.getObligateRaw();
+    if (!raw.url || !raw.apiKey || !raw.enabled) return unavailable;
+    try {
+      const res = await fetch(`${raw.url}/api/oauth/verify-totp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${raw.apiKey}` },
+        body: JSON.stringify({ userId: obligateUserId, code, consume: true }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) {
+        logger.warn({ obligateUserId, status: res.status }, 'Obligate verify-totp: non-2xx');
+        return unavailable;
+      }
+      const data = await res.json() as { success?: boolean; data?: { valid?: unknown; step?: unknown; mfaEpoch?: unknown } };
+      if (!data?.success) return unavailable;
+      const epoch = Number(data.data?.mfaEpoch);
+      const mfaEpoch = Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : null;
+      if (data.data?.valid === true) {
+        const step = Number(data.data?.step);
+        if (!Number.isSafeInteger(step) || step < 0) {
+          logger.warn({ obligateUserId }, 'Obligate verify-totp: valid without a step — refused (fail closed)');
+          return unavailable;
+        }
+        return { result: 'valid', mfaEpoch };
+      }
+      return { result: 'invalid', mfaEpoch };
+    } catch (err) {
+      logger.warn({ err: err instanceof Error ? err.message : String(err), obligateUserId }, 'Obligate verify-totp: unreachable');
+      return unavailable;
+    }
+  },
+
+  /**
+   * The user's credential version at Obligate (GET /api/oauth/users/:id/mfa-epoch, read by us:
+   * never taken from an inbound push). 'ok' with active=false: no longer active for this app;
+   * 'gone': Obligate's 404 (no such user / no SSO link); 'unavailable': not readable now.
+   */
+  async readMfaEpoch(obligateUserId: number): Promise<{ kind: 'ok'; mfaEpoch: number; active: boolean } | { kind: 'gone' } | { kind: 'unavailable' }> {
+    const raw = await appConfigService.getObligateRaw();
+    if (!raw.url || !raw.apiKey || !raw.enabled) return { kind: 'unavailable' };
+    try {
+      const res = await fetch(`${raw.url}/api/oauth/users/${encodeURIComponent(String(obligateUserId))}/mfa-epoch`, {
+        headers: { 'Authorization': `Bearer ${raw.apiKey}` },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (res.status === 404) return { kind: 'gone' };
+      if (!res.ok) return { kind: 'unavailable' };
+      const data = await res.json() as { success?: boolean; data?: { mfaEpoch?: unknown; active?: unknown } };
+      const epoch = Number(data?.data?.mfaEpoch);
+      if (!data?.success || !Number.isSafeInteger(epoch) || epoch < 0) return { kind: 'unavailable' };
+      return { kind: 'ok', mfaEpoch: epoch, active: data.data?.active === true };
+    } catch {
+      return { kind: 'unavailable' };
+    }
+  },
 };

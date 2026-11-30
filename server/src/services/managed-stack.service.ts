@@ -199,6 +199,12 @@ export async function managedStackTeamRowIds(project: string, managedEngineId: n
 export async function canAccessManagedStackKey(userId: number, stack: ManagedStackKey): Promise<boolean> {
   const rowIds = await managedStackTeamRowIds(stack.composeProject, stack.engineId);
   if (rowIds.length === 0) {
+    // An access key reaches the managed stacks it created even before they have a stacks row
+    // (draft, never deployed): its perimeter holds them by (project, engine).
+    const { restrictedKey, keyCreatedManagedStack } = await import('./aiKeys/keyContext');
+    const key = restrictedKey();
+    if (key && key.userId === userId && await keyCreatedManagedStack(key, stack.composeProject, stack.engineId ?? null)) return true;
+    // Otherwise as the creator (the key's teams: a selected perimeter never holds "all resources").
     const teams = await teamService.getTeamsForUser(userId);
     return teams.some((t) => t.allResources);
   }

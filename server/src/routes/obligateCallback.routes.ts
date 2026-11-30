@@ -183,6 +183,18 @@ async function clearSyncMark(userId: number): Promise<void> {
  * `readUpdatedAt` (the roster sweep): the row as read BEFORE the roster — if it
  * changed since (e.g. a sign-in just after the roster read), nothing is done.
  */
+/** The AI access keys of an account whose SSO access is revoked go with it (a later re-enable does not bring them back). */
+async function revokeAiKeys(localUserId: number, reason: string): Promise<void> {
+  try {
+    const { aiKeysService } = await import('../services/aiKeys/aiKeys.service');
+    const n = await aiKeysService.revokeAllForUser(localUserId, `SSO access revoked (${reason})`);
+    if (n) logger.info({ localUserId, revoked: n, reason }, 'Obligate SSO: AI access keys revoked');
+  } catch (err) {
+    // The keys are refused anyway while the account is disabled (checked on every request).
+    logger.warn({ err, localUserId }, 'Obligate SSO: AI access key revocation failed');
+  }
+}
+
 async function revokeSsoAccess(
   account: SsoAccount, obligateUserId: number, reason: string, readUpdatedAt?: Date | string | null,
 ): Promise<'disabled' | 'already_disabled' | 'changed'> {
@@ -205,6 +217,7 @@ async function revokeSsoAccess(
     });
     if (disabled) {
       await destroyUserSessions(account.id, reason);
+      await revokeAiKeys(account.id, reason);
       logger.info({ obligateUserId, localUserId: account.id, reason, roleBefore: account.role },
         'Obligate SSO: og_ account disabled (Obligate no longer lets this user sign in here)');
       return 'disabled';
@@ -220,6 +233,7 @@ async function revokeSsoAccess(
   // Already disabled (or disabled meanwhile): no mark, no updated_at change
   await db('users').where({ id: account.id, role: 'admin', is_active: false }).update({ role: 'user' });
   await destroyUserSessions(account.id, reason, true);
+  await revokeAiKeys(account.id, reason);
   return 'already_disabled';
 }
 
@@ -837,6 +851,24 @@ router.post('/sso-user-sync', async (req, res) => {
     if (!(await obligateService.verifyInboundBearer(req.headers.authorization))) { res.status(401).json({ success: false }); return; }
 
     const body = (req.body ?? {}) as Record<string, unknown>;
+    // credentials-changed {obligateUserId, mfaEpoch}: the user's password / TOTP / activation
+    // changed at Obligate. The push proves nothing and its epoch is never used: we re-read the epoch
+    // from Obligate and revoke the AI access keys created under another one (restrictive only: a
+    // forged push can at worst revoke keys whose epoch really changed). Unreadable → 503, retried
+    // by Obligate's persisted queue.
+    if (body.action === 'credentials-changed') {
+      const oid = positiveInt(body.obligateUserId);
+      if (!oid) { res.status(400).json({ success: false, error: 'Missing fields' }); return; }
+      noteSyncCall(req.ip);
+      const account = await linkedSsoAccount(oid);
+      if (!account) { res.json({ success: true }); return; }
+      const { aiKeysService } = await import('../services/aiKeys/aiKeys.service');
+      const r = await aiKeysService.applyCredentialsChanged(oid, account.id);
+      if (r === 'retry') { res.status(503).json({ success: false, error: 'Obligate MFA epoch unreadable, retry later' }); return; }
+      if (r.revoked) logger.info({ obligateUserId: oid, localUserId: account.id, revoked: r.revoked }, 'SSO sync: credentials changed at Obligate — AI access keys revoked');
+      res.json({ success: true });
+      return;
+    }
     obligateId = positiveInt(body.obligateUserId);
     action = SYNC_ACTIONS.find((a) => a === body.action);
     // Obligate always sends remoteUserId; a malformed one is refused, but

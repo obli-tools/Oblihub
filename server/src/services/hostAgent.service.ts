@@ -292,9 +292,10 @@ export function desiredAgent(
   const gpuMode = gpuModeFor(mode, facts);
   if (mode === 'always') return { want: true, gpuMode, reason: null };
   if (!facts.nvidiaRuntime && !facts.cdiNvidia) return { want: false, gpuMode: 'none', reason: NO_GPU_MESSAGE };
-  if (engine.type === 'local' && localGpuAvailable) {
-    return { want: false, gpuMode: 'none', reason: 'nvidia-smi works inside Oblihub: the local engine needs no agent' };
-  }
+  // A GPU engine always gets its agent, the local one included even when nvidia-smi works inside
+  // Oblihub: only the agent (host PID namespace) sees which process / container uses each GPU,
+  // which the Resources view and the gpu-util attribution need.
+  void localGpuAvailable;
   return { want: true, gpuMode, reason: null };
 }
 
@@ -338,6 +339,10 @@ function agentCreateOptions(gpuMode: AgentGpuMode): Docker.ContainerCreateOption
     HostConfig: {
       RestartPolicy: { Name: 'unless-stopped' },
       NetworkMode: 'none',
+      // Host PID namespace: nvidia-smi only lists the GPU processes of its own namespace, and the
+      // per-process view (which container uses which GPU, compute and VRAM) needs host PIDs and
+      // their /proc/<pid>/cgroup. Read-only use: no capability, no network, no new privileges.
+      PidMode: 'host',
       CapDrop: ['ALL'],
       SecurityOpt: ['no-new-privileges:true'],
       Memory: 64 * MiB,

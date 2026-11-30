@@ -11,13 +11,17 @@ import { routes } from './routes';
 import obligateCallbackRoutes from './routes/obligateCallback.routes';
 import wakeInternalRoutes from './routes/wakeInternal.routes';
 import { obligateService } from './services/obligate.service';
+import { aiKeyApi, aiKeyAuth } from './middleware/aiKeyAuth';
+import { TRUSTED_PROXIES } from './services/aiKeys/ipEntries';
+import { mcpHandler } from './services/aiKeys/mcp';
+import { oauthPublicRouter, mcpChallenge } from './services/aiKeys/oauth';
 
 const PgSession = connectPgSimple(session);
 
 export function createApp() {
   const app = express();
 
-  app.set('trust proxy', 1);
+  app.set('trust proxy', TRUSTED_PROXIES);
   app.use(
     helmet({
       contentSecurityPolicy: {
@@ -57,6 +61,16 @@ export function createApp() {
   }));
 
   app.use(apiLimiter);
+
+  // OAuth 2.1 of the Claude connectors: /.well-known/oauth-*, POST /oauth/token (services/aiKeys/oauth.ts).
+  app.use(oauthPublicRouter);
+  // MCP server of the AI access keys (JSON-RPC 2.0 over POST, services/aiKeys/mcp.ts).
+  app.post('/mcp', aiKeyAuth(mcpChallenge), (req, res, next) => { mcpHandler(req, res).catch(next); });
+  app.all('/mcp', (_req, res) => { res.setHeader('Allow', 'POST'); res.status(405).json({ error: 'Use POST (JSON-RPC 2.0)' }); });
+
+  // AI access keys (`Authorization: Bearer ohk_…`): only the routes of keyRoutes.ts, as the key's
+  // creator narrowed to its perimeter. Before every /api router (/api/auth included).
+  app.use('/api', aiKeyApi);
 
   app.get('/health', async (_req, res) => {
     try {

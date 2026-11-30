@@ -279,7 +279,7 @@ function mpsPlanFor(
     return null;
   }
   if (mpsLive !== true) {
-    warnings.push(`MPS is enabled but no live MPS daemon was seen in ${dir} within the last 60 s — MPS settings not applied (the miner runs as a plain CUDA process)`);
+    warnings.push(`MPS is enabled but no live MPS daemon was seen in ${dir} within the last 60 s — MPS settings not applied (the stack runs as a plain CUDA process)`);
     return null;
   }
   if (validGpuIds != null && validGpuIds.length === 0) {

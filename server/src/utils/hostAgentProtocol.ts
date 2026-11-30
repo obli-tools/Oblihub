@@ -10,7 +10,7 @@ import type { GpuInfo, GpuLiveStat } from '@oblihub/shared';
 
 /** Bump when the script or the agent container spec changes: a label mismatch makes Oblihub
  *  remove and recreate the agent on every engine. */
-export const AGENT_VERSION = '1';
+export const AGENT_VERSION = '2';
 
 /** One query for both the catalog (GpuInfo) and the live sample (GpuLiveStat): one exec per poll
  *  instead of three. Order matters: parseNvidiaSmiGpuCsv reads the fields after `name` from the end. */
@@ -119,7 +119,19 @@ export function buildAgentScript(nvidiaQuery: string): string {
     'echo @@df; df -kP / | tail -n 1',
     'echo @@thermal; for z in /sys/class/thermal/thermal_zone*; do [ -r $z/temp ] && echo $(cat $z/type 2>/dev/null):$(cat $z/temp 2>/dev/null); done',
     'if command -v nvidia-smi >/dev/null 2>&1; then echo @@gpu; nvidia-smi --query-gpu=' + nvidiaQuery
-      + ' --format=csv,noheader,nounits 2>&1; else echo @@nogpu; fi',
+      + ' --format=csv,noheader,nounits 2>&1;',
+    // Per-process GPU use (the agent runs in the host PID namespace, so these are host PIDs):
+    // VRAM per process, compute (SM %) per process when the driver supports pmon, and the
+    // container each PID belongs to (the 64-hex id in its cgroup path).
+    ' A=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits 2>/dev/null);',
+    ' M=$(nvidia-smi pmon -c 1 -s u 2>/dev/null);',
+    ' echo @@gpuapps; echo "$A";',
+    ' echo @@pmon; echo "$M";',
+    ' echo @@cgroups; for p in $( (echo "$A" | cut -d, -f2; echo "$M" | grep -v "^#" | awk \'{print $2}\') | tr -d " " | sort -u); do',
+    '  case "$p" in *[!0-9]*|"") continue;; esac;',
+    '  echo "$p $(grep -o -m1 -E \'[0-9a-f]{64}\' /proc/$p/cgroup 2>/dev/null)";',
+    ' done;',
+    'else echo @@nogpu; fi',
     'echo @@END',
     // A missing or bad interval must not turn the loop into a busy spin.
     'sleep $OBLIHUB_AGENT_INTERVAL || sleep 3',
@@ -142,7 +154,71 @@ export interface AgentSample {
   cpuModel: string | null;
   disk: { totalBytes: number; usedBytes: number } | null;
   cpuTemperatureCelsius: number | null;
-  gpu: { present: boolean; error: string | null; gpus: GpuInfo[]; live: GpuLiveStat[] };
+  gpu: { present: boolean; error: string | null; gpus: GpuInfo[]; live: GpuLiveStat[]; processes: AgentGpuProcess[] | null };
+}
+
+/** One process using a GPU, as the agent saw it (host PIDs). */
+export interface AgentGpuProcess {
+  gpuIndex: string | null;
+  gpuUuid: string | null;
+  pid: number;
+  /** VRAM of this process; null when only pmon listed it (graphics context, no compute app row). */
+  usedMemoryMb: number | null;
+  /** SM (compute) % from `nvidia-smi pmon`; null when the driver does not report it. */
+  smPercent: number | null;
+  /** 64-hex Docker id from the process cgroup; null for a host process (or an unreadable /proc). */
+  containerId: string | null;
+}
+
+/**
+ * Merges the agent's @@gpuapps (gpu_uuid,pid,used_memory), @@pmon and @@cgroups sections into one
+ * row per (GPU, pid). `null` when the agent sent none of them (an agent older than version 2).
+ */
+export function parseGpuProcesses(
+  sections: { apps?: string[]; pmon?: string[]; cgroups?: string[] },
+  gpus: Array<Pick<GpuInfo, 'index' | 'uuid'>>,
+): AgentGpuProcess[] | null {
+  if (!sections.apps && !sections.pmon) return null;
+  const indexOfUuid = new Map<string, string>();
+  const uuidOfIndex = new Map<string, string>();
+  for (const g of gpus) {
+    if (g.uuid) { indexOfUuid.set(g.uuid.toLowerCase(), g.index); uuidOfIndex.set(g.index, g.uuid); }
+  }
+  const containerOf = new Map<number, string>();
+  for (const raw of sections.cgroups ?? []) {
+    const m = /^\s*(\d+)\s+([0-9a-f]{64})\s*$/.exec(raw);
+    if (m) containerOf.set(Number(m[1]), m[2]);
+  }
+  const rows = new Map<string, AgentGpuProcess>();
+  const keyOf = (gpu: string, pid: number) => `${gpu}|${pid}`;
+  for (const raw of sections.apps ?? []) {
+    const parts = raw.split(',').map((p) => p.trim());
+    if (parts.length < 3) continue;
+    const pid = Number(parts[1]);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const uuid = optString(parts[0]);
+    const index = uuid ? indexOfUuid.get(uuid.toLowerCase()) ?? null : null;
+    rows.set(keyOf(index ?? uuid ?? '?', pid), {
+      gpuIndex: index, gpuUuid: uuid, pid, usedMemoryMb: optNumber(parts[2]), smPercent: null, containerId: containerOf.get(pid) ?? null,
+    });
+  }
+  // `# gpu pid type sm mem …` then rows like `0 12345 C 58 20 - - …`; '-' = not reported.
+  for (const raw of sections.pmon ?? []) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const f = line.split(/\s+/);
+    if (f.length < 4 || !/^\d+$/.test(f[0])) continue;
+    const pid = Number(f[1]);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const index = f[0];
+    const sm = optNumber(f[3]);
+    const existing = rows.get(keyOf(index, pid));
+    if (existing) { existing.smPercent = sm; continue; }
+    rows.set(keyOf(index, pid), {
+      gpuIndex: index, gpuUuid: uuidOfIndex.get(index) ?? null, pid, usedMemoryMb: null, smPercent: sm, containerId: containerOf.get(pid) ?? null,
+    });
+  }
+  return [...rows.values()];
 }
 
 const CPU_ZONE_RE = /pkg|core|cpu|k1[0-9]temp|k8temp/i;
@@ -241,7 +317,7 @@ export function parseAgentSample(lines: string[]): AgentSample | null {
   const modelLine = section('cpumodel').find((l) => l.includes(':'));
   const cpuModel = modelLine ? modelLine.slice(modelLine.indexOf(':') + 1).trim() || null : null;
 
-  let gpu: AgentSample['gpu'] = { present: false, error: null, gpus: [], live: [] };
+  let gpu: AgentSample['gpu'] = { present: false, error: null, gpus: [], live: [], processes: null };
   if (sections.has('gpu')) {
     const parsed = parseNvidiaSmiGpuCsv(section('gpu').join('\n'));
     gpu = {
@@ -249,6 +325,11 @@ export function parseAgentSample(lines: string[]): AgentSample | null {
       error: parsed.errors.length > 0 ? parsed.errors.join('; ') : null,
       gpus: parsed.gpus,
       live: parsed.live,
+      processes: parseGpuProcesses({
+        apps: sections.get('gpuapps'),
+        pmon: sections.get('pmon'),
+        cgroups: sections.get('cgroups'),
+      }, parsed.gpus),
     };
   }
 

@@ -487,7 +487,7 @@ function processLine(line: string): void {
   // Only stamp if this Critical stack is actually watched by an Opportunistic — cheap early-out
   // for hits against Critical stacks nobody yields to.
   if (!criticalToOpportunistic.has(stackId)) return;
-  markCriticalBusy(stackId);
+  markCriticalBusy(stackId, Date.now(), 'traffic');
 }
 
 async function pollFile(): Promise<void> {
