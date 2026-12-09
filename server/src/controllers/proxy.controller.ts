@@ -1,4 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
+import crypto from 'crypto';
 import { db } from '../db';
 import { proxyHostService, redirectionService, streamService, deadHostService, certificateService, accessListService, customPageService } from '../services/proxy.service';
 import { stackService } from '../services/stack.service';
@@ -229,8 +230,25 @@ export const proxyController = {
     try {
       const id = parseInt(req.params.id, 10);
       const { certificate, key, chain } = req.body;
-      if (!certificate || !key) throw new AppError(400, 'Certificate and key required');
-      await letsEncryptService.uploadCustomCert(id, certificate, key, chain);
+      if (typeof certificate !== 'string' || typeof key !== 'string' || !certificate.trim() || !key.trim()) {
+        throw new AppError(400, 'Certificate and key required');
+      }
+      if (chain != null && typeof chain !== 'string') throw new AppError(400, 'Chain must be PEM text');
+      const record = await certificateService.getById(id);
+      if (!record) throw new AppError(404, 'Certificate not found');
+      if (record.provider === 'letsencrypt') throw new AppError(400, 'This is a Let\'s Encrypt certificate: Oblihub renews it itself');
+      // Refuse what nginx would choke on (or silently serve wrong) BEFORE touching the files:
+      // unreadable PEM, a key that is not the certificate's, a certificate already expired.
+      let x509: crypto.X509Certificate;
+      let privateKey: crypto.KeyObject;
+      try { x509 = new crypto.X509Certificate(certificate); } catch { throw new AppError(400, 'The certificate is not a readable PEM certificate'); }
+      try { privateKey = crypto.createPrivateKey(key); } catch { throw new AppError(400, 'The key is not a readable, unencrypted PEM private key'); }
+      if (!x509.checkPrivateKey(privateKey)) throw new AppError(400, 'This key does not belong to this certificate');
+      if (new Date(x509.validTo).getTime() < Date.now()) throw new AppError(400, `This certificate expired on ${x509.validTo}`);
+      if (chain?.trim()) {
+        try { new crypto.X509Certificate(chain); } catch { throw new AppError(400, 'The chain is not readable PEM'); }
+      }
+      await letsEncryptService.uploadCustomCert(id, certificate, key, chain?.trim() ? chain : undefined);
       res.json({ success: true });
     } catch (err) { next(err); }
   },

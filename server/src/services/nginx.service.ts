@@ -725,20 +725,38 @@ function generateProxyHostConfig(host: ProxyHost, accessLists: AccessList[] = []
   // but a stable order keeps the emitted config diff-friendly across reloads.
   if (host.routes && host.routes.length > 0) {
     const routes = [...host.routes].sort((a, b) => b.pathIn.length - a.pathIn.length);
-    for (const route of routes) {
+    routes.forEach((route, routeIdx) => {
       const rPath = sanitizeForNginx(route.pathIn);
       const rScheme = route.forwardScheme === 'https' ? 'https' : 'http';
       const rHost = sanitizeForNginx(route.forwardHost);
       const rPort = route.forwardPort;
-      // Path-rewrite trick: `proxy_pass http://host:port/newprefix` (trailing URI) tells nginx
-      // to strip the location's matched prefix from $uri and prepend /newprefix before sending
-      // upstream. Without a trailing URI, nginx passes the full request URI through unchanged.
+      // CRITICAL: the upstream goes through a variable (`set $v …; proxy_pass $v;`), never a
+      // literal `proxy_pass http://host:port`. A literal host is resolved ONCE at nginx load and
+      // creates an implicit upstream group "host:port". Worse, `location /` uses `proxy_pass
+      // $upstream` with the same host:port — nginx then matches that implicit group instead of
+      // asking the resolver, so the WHOLE host stays pinned to the container's old IP after it
+      // is recreated (502 "Host is unreachable" until a manual reload).
+      const rVar = `$oblihub_route_${String(route.id ?? `i${routeIdx}`).replace(/[^A-Za-z0-9_]/g, '_')}`;
+      // Path rewrite: with a variable in proxy_pass nginx no longer swaps the matched prefix for
+      // a trailing URI, so the rewrite is an explicit `rewrite … break` (same result: strip the
+      // location prefix, prepend the new one, query string kept). `break` stops every later
+      // rewrite-module directive of the location — including the `if (…) { return 403; }`
+      // group/email guards — so it is emitted LAST, right before the closing brace.
       const rewrite = (route.pathRewrite || '').trim();
-      const rUpstream = rewrite.length > 0
-        ? `${rScheme}://${rHost}:${rPort}${rewrite.startsWith('/') ? rewrite : '/' + rewrite}`
-        : `${rScheme}://${rHost}:${rPort}`;
+      let rewriteLine = '';
+      if (rewrite.length > 0) {
+        const prefix = rPath.replace(/^(\^~|=)\s+/, '').trim();
+        if (prefix.startsWith('~')) {
+          logger.warn({ hostId: host.id, routeId: route.id }, 'route.pathRewrite ignored on a regex location');
+        } else {
+          const newPrefix = sanitizeForNginx(rewrite.startsWith('/') ? rewrite : '/' + rewrite);
+          const prefixRe = prefix.replace(/[.*+?^$()|[\]]/g, '\\$&');
+          rewriteLine = `        rewrite "^${prefixRe}(.*)$" "${newPrefix}$1" break;\n`;
+        }
+      }
 
       conf += `    location ${rPath} {\n`;
+      conf += `        set ${rVar} ${rScheme}://${rHost}:${rPort};\n`;
       // Auth mode:
       //   'inherit' → nothing to emit; server-scope `auth_request` (if any) applies via inheritance.
       //   'none'    → `auth_request off` — this route bypasses the sidecar completely (useful for
@@ -791,7 +809,7 @@ function generateProxyHostConfig(host: ProxyHost, accessLists: AccessList[] = []
           });
         }
       }
-      conf += `        proxy_pass ${rUpstream};\n`;
+      conf += `        proxy_pass ${rVar};\n`;
       conf += `        proxy_set_header Host $host;\n`;
       conf += `        proxy_set_header X-Real-IP $remote_addr;\n`;
       conf += `        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n`;
@@ -842,8 +860,9 @@ function generateProxyHostConfig(host: ProxyHost, accessLists: AccessList[] = []
       conf += `        proxy_connect_timeout ${rConnect}s;\n`;
       conf += `        proxy_send_timeout ${rSend}s;\n`;
       conf += `        proxy_read_timeout ${rRead}s;\n`;
+      conf += rewriteLine;
       conf += `    }\n\n`;
-    }
+    });
   }
 
   // Main location

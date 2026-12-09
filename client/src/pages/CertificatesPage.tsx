@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { RefreshCw, Plus, Trash2, Shield, Upload, RotateCw, ChevronDown, ChevronRight, FileText } from 'lucide-react';
 import { proxyApi } from '@/api/proxy.api';
 import type { Certificate } from '@oblihub/shared';
@@ -37,12 +37,42 @@ export function CertificatesPage() {
     if (!domainNames.length) { toast.error('Enter at least one domain'); return; }
     if (form.provider === 'letsencrypt' && !form.email) { toast.error('Email required for Let\'s Encrypt'); return; }
     try {
-      await proxyApi.createCertificate({ domainNames, provider: form.provider, acmeEmail: form.email });
-      toast.success(form.provider === 'letsencrypt' ? 'Certificate request started...' : 'Certificate created');
+      const created = await proxyApi.createCertificate({ domainNames, provider: form.provider, acmeEmail: form.email });
+      toast.success(form.provider === 'letsencrypt' ? 'Certificate request started...' : 'Certificate created: upload its files');
+      if (form.provider !== 'letsencrypt') openUpload(created);
       setShowCreate(false);
       setForm({ domains: '', provider: 'letsencrypt', email: '' });
       load();
     } catch { toast.error('Failed to create certificate'); }
+  };
+
+  // Custom certificate: the record only holds the domains until its PEM files are uploaded here.
+  const [uploadFor, setUploadFor] = useState<Certificate | null>(null);
+  const [pem, setPem] = useState({ certificate: '', key: '', chain: '' });
+  const [uploading, setUploading] = useState(false);
+  const openUpload = (cert: Certificate) => { setPem({ certificate: '', key: '', chain: '' }); setUploadFor(cert); };
+  const readFile = (field: 'certificate' | 'key' | 'chain') => async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 256 * 1024) { toast.error('File too large for a PEM file'); return; }
+    const text = await file.text();
+    setPem(p => ({ ...p, [field]: text }));
+  };
+  const handleUpload = async () => {
+    if (!uploadFor) return;
+    if (!pem.certificate.trim() || !pem.key.trim()) { toast.error('Certificate and key required'); return; }
+    setUploading(true);
+    try {
+      await proxyApi.uploadCertificate(uploadFor.id, { certificate: pem.certificate, key: pem.key, chain: pem.chain.trim() || undefined });
+      toast.success('Certificate installed');
+      setUploadFor(null);
+      setPem({ certificate: '', key: '', chain: '' });
+      load();
+    } catch (err) {
+      const msg = (err as { response?: { data?: { error?: string; message?: string } } })?.response?.data;
+      toast.error(msg?.error || msg?.message || 'Upload failed');
+    } finally { setUploading(false); }
   };
 
   const handleDelete = async (id: number) => {
@@ -132,6 +162,48 @@ export function CertificatesPage() {
         </div>
       )}
 
+      {uploadFor && (
+        <div className="rounded-xl border border-border bg-bg-secondary p-4 mb-6 space-y-3">
+          <h3 className="text-sm font-semibold text-text-secondary">
+            Upload certificate files — <span className="font-mono text-text-primary">{uploadFor.domainNames.join(', ')}</span>
+          </h3>
+          <p className="text-xs text-text-muted">
+            PEM files: the certificate, its private key (unencrypted) and, if your CA gave one, the intermediate chain.
+            The key must match the certificate. Uploading again replaces the current files.
+          </p>
+          {([
+            ['certificate', 'Certificate (.crt / .pem)', '-----BEGIN CERTIFICATE-----'],
+            ['key', 'Private key (.key)', '-----BEGIN PRIVATE KEY-----'],
+            ['chain', 'Chain (optional)', '-----BEGIN CERTIFICATE-----'],
+          ] as const).map(([field, label, placeholder]) => (
+            <div key={field} className="space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-text-secondary">{label}</span>
+                <label className="text-xs text-accent hover:underline cursor-pointer">
+                  Choose file…
+                  <input type="file" accept=".pem,.crt,.cer,.key,.txt" className="hidden" onChange={readFile(field)} />
+                </label>
+              </div>
+              <textarea
+                value={pem[field]}
+                onChange={e => setPem(p => ({ ...p, [field]: e.target.value }))}
+                placeholder={placeholder}
+                rows={field === 'chain' ? 3 : 5}
+                spellCheck={false}
+                autoComplete="off"
+                className="w-full rounded-lg border border-border bg-bg-tertiary px-3 py-2 font-mono text-[11px] text-text-primary focus:outline-none focus:ring-1 focus:ring-accent"
+              />
+            </div>
+          ))}
+          <div className="flex gap-2">
+            <button onClick={handleUpload} disabled={uploading} className="px-4 py-1.5 text-sm rounded-lg bg-accent text-white hover:bg-accent-hover disabled:opacity-50">
+              {uploading ? 'Uploading…' : 'Upload'}
+            </button>
+            <button onClick={() => { setUploadFor(null); setPem({ certificate: '', key: '', chain: '' }); }} className="px-4 py-1.5 text-sm rounded-lg border border-border text-text-secondary hover:bg-bg-hover">Cancel</button>
+          </div>
+        </div>
+      )}
+
       <div className="rounded-xl border border-border bg-bg-secondary overflow-hidden">
         <table className="w-full text-sm">
           <thead>
@@ -194,6 +266,15 @@ export function CertificatesPage() {
                             <RotateCw size={14} />
                           </button>
                         )}
+                        {cert.provider !== 'letsencrypt' && (
+                          <button
+                            onClick={() => openUpload(cert)}
+                            className="p-1 rounded hover:bg-bg-hover text-text-muted hover:text-accent"
+                            title={cert.status === 'valid' ? 'Replace the certificate files' : 'Upload the certificate and its key'}
+                          >
+                            <Upload size={14} />
+                          </button>
+                        )}
                         <button onClick={() => handleDelete(cert.id)} className="p-1 rounded hover:bg-bg-hover text-text-muted hover:text-status-down" title="Delete">
                           <Trash2 size={14} />
                         </button>
@@ -230,7 +311,9 @@ export function CertificatesPage() {
                           </pre>
                         ) : (
                           <div className="text-[11px] text-text-muted italic">
-                            No log entries yet. {cert.status === 'pending' && 'Polling — entries will appear here as Let\'s Encrypt is contacted.'}
+                            {cert.provider !== 'letsencrypt'
+                              ? (cert.status === 'pending' ? 'Waiting for its files: use the upload button on this row.' : 'No log entries.')
+                              : <>No log entries yet. {cert.status === 'pending' && 'Polling — entries will appear here as Let\'s Encrypt is contacted.'}</>}
                           </div>
                         )}
                       </td>

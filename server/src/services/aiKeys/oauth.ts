@@ -11,7 +11,7 @@ import { CLIENT_ID_RE, clientSecretMatches, hashSecret, newOAuthToken } from './
 import { auditKey } from './keyAudit';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// OAuth 2.1 authorization server of the Claude connectors (AI access keys of kind 'connector'), as
+// OAuth 2.1 authorization server of the MCP connectors (AI access keys of kind 'connector'), as
 // the MCP authorization spec expects it (2025-06-18) — the Obliance / Oblimint model:
 //
 //   GET  /.well-known/oauth-protected-resource[/mcp]    RFC 9728 (resource /mcp)
@@ -22,8 +22,9 @@ import { auditKey } from './keyAudit';
 //   POST /oauth/token              authorization_code (PKCE S256) | refresh_token
 //
 // Confidential pre-registered clients only (client id / secret shown once when the connector is
-// created; claude.ai « Advanced settings »): no dynamic registration. Redirect URIs: Claude's
-// callbacks and loopback (AI_CONNECTOR_REDIRECT_URIS). Only the connector's OWNER may approve it: the
+// created; claude.ai « Advanced settings », or another AI client): no dynamic registration. Redirect
+// URIs: the connector's own list (oauth_redirect_uris, set by its owner with a fresh second factor),
+// by default Claude's callbacks (AI_CONNECTOR_REDIRECT_URIS), plus loopback. Only the connector's OWNER may approve it: the
 // tokens act as the key, i.e. its creator's current rights within its rights and perimeter
 // (aiKeysService.verifyAccessToken → contextFor, every request). Codes live 5 min and are single
 // use, access tokens 1 h, refresh tokens 60 days and rotate at each use — a code or refresh token
@@ -69,7 +70,8 @@ async function checkAuthorize(q: Record<string, unknown>, userId: number): Promi
   if (!connector) throw new AppError(400, 'Unknown, expired or revoked connector (client_id)');
   if (connector.user_id !== userId) throw new AppError(403, 'Only the account that created this connector can authorize it');
   const redirectUri = str(q.redirect_uri);
-  if (!redirectUri || !aiConnectorRedirectAllowed(redirectUri)) throw new AppError(400, 'This redirect address is not allowed for a connector');
+  const own = Array.isArray(connector.oauth_redirect_uris) ? (connector.oauth_redirect_uris as unknown[]).filter((u): u is string => typeof u === 'string') : null;
+  if (!redirectUri || !aiConnectorRedirectAllowed(redirectUri, own)) throw new AppError(400, 'This redirect address is not allowed for a connector');
   if (str(q.response_type) !== 'code') throw new AppError(400, 'Only response_type=code is supported');
   const codeChallenge = str(q.code_challenge, 256);
   if (str(q.code_challenge_method) !== 'S256' || !/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge)) {

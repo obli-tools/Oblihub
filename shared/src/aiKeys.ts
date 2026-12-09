@@ -71,8 +71,8 @@ export const AI_KEY_APPROVAL_MESSAGE = "Autoriser l'action avec un 2FA télépho
 
 /**
  * 'key': a bearer secret ohk_… (Claude Code, any MCP client).
- * 'connector': an OAuth 2.1 client (claude.ai custom connector, Claude
- * Desktop): client id + secret, no bearer secret; its tokens work on /mcp only.
+ * 'connector': an OAuth 2.1 client (claude.ai custom connector, Claude Desktop, or another
+ * AI client through its redirect URIs): client id + secret, no bearer secret; its tokens work on /mcp only.
  */
 export type AiKeyKind = 'key' | 'connector';
 
@@ -91,7 +91,10 @@ export function aiKeyDomainCovers(domains: readonly string[], host: string): boo
   return domains.some((d) => h === d || h.endsWith(`.${d}`));
 }
 
-/** Redirect URIs a connector may send its authorization to: Claude's callbacks, and loopback. */
+/**
+ * Default redirect URIs of a connector (Claude's callbacks). A connector may carry its own list
+ * instead (another AI client); loopback is always allowed on top of it.
+ */
 export const AI_CONNECTOR_REDIRECT_URIS: readonly string[] = [
   'https://claude.ai/api/mcp/auth_callback',
   'https://claude.com/api/mcp/auth_callback',
@@ -104,11 +107,37 @@ export const AI_CONNECTOR_REDIRECT_URIS: readonly string[] = [
 interface ParsedUrl { protocol: string; hostname: string; username: string; password: string; hash: string }
 const WhatwgUrl = (globalThis as unknown as { URL: new (input: string) => ParsedUrl }).URL;
 
-export function aiConnectorRedirectAllowed(uri: string): boolean {
-  if (AI_CONNECTOR_REDIRECT_URIS.includes(uri)) return true;
+export const AI_CONNECTOR_MAX_REDIRECT_URIS = 10;
+
+function isLoopbackHttp(u: ParsedUrl): boolean {
+  return u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]');
+}
+
+/**
+ * A redirect URI an owner may add to a connector: https (http only on loopback), no user info, no
+ * fragment (RFC 6749 §3.1.2), at most 2048 chars. Returns it trimmed (compared exactly at
+ * authorization time), or null.
+ */
+export function normalizeAiConnectorRedirectUri(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const uri = raw.trim();
+  if (!uri || uri.length > 2048 || /\s/.test(uri) || uri.includes('#')) return null;
+  let u: ParsedUrl;
+  try { u = new WhatwgUrl(uri); } catch { return null; }
+  if (u.username || u.password || u.hash || !u.hostname) return null;
+  if (u.protocol !== 'https:' && !isLoopbackHttp(u)) return null;
+  return uri;
+}
+
+/**
+ * Where a connector may send its authorization: its own list (null = the default, Claude's
+ * callbacks), exact match, and http loopback (Claude Code, desktop clients).
+ */
+export function aiConnectorRedirectAllowed(uri: string, allowed?: readonly string[] | null): boolean {
+  if ((allowed ?? AI_CONNECTOR_REDIRECT_URIS).includes(uri)) return true;
   let u: ParsedUrl;
   try { u = new WhatwgUrl(uri); } catch { return false; }
-  return u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]') && !u.username && !u.password && !u.hash;
+  return isLoopbackHttp(u) && !u.username && !u.password && !u.hash;
 }
 
 export interface AiAccessKey {
@@ -119,6 +148,8 @@ export interface AiAccessKey {
   kind: AiKeyKind;
   /** Connector: its public OAuth client id. */
   oauthClientId: string | null;
+  /** Connector: its own redirect URIs; null = the default (Claude's callbacks). Always null for a key. */
+  redirectUris: string[] | null;
   /** Display prefix `ohk_<id>_<6 chars>` — never the secret. */
   prefix: string;
   scopes: AiKeyScope[];
@@ -154,7 +185,7 @@ export interface AiAccessKeyCreated {
   key: AiAccessKey;
   /** Bearer key ohk_… (kind 'key'); empty for a connector. */
   secret: string;
-  /** Connector only: client id + secret to paste in Claude. */
+  /** Connector only: client id + secret to paste in the AI client (Claude by default). */
   oauth?: { clientId: string; clientSecret: string };
 }
 
@@ -181,6 +212,8 @@ export interface AiAccessKeyInput {
   domainScope?: AiKeyPerimeterMode;
   domains?: string[];
   allowedIps?: string[];
+  /** Connector only: its redirect URIs; null = back to the default (Claude's callbacks). */
+  redirectUris?: string[] | null;
   /** ISO date; null = never. */
   expiresAt?: string | null;
   /** Fresh second factor (local TOTP or the Obligate code of an og_ account). */

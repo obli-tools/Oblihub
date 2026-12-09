@@ -38,7 +38,8 @@ function CreatedDialog({ created, onClose }: { created: AiAccessKeyCreated; onCl
           {created.oauth && (
             <p className="text-xs text-text-secondary">
               In claude.ai: Settings › Connectors › Add custom connector, paste the URL, then « Advanced settings » with the client id and secret.
-              Claude then sends you to this Oblihub to authorize it (signed in as yourself).
+              Another AI client: same URL, client id and secret, with its callback URL in the connector's redirect URIs.
+              The client then sends you to this Oblihub to authorize it (signed in as yourself).
             </p>
           )}
           {rows.map(([label, value]) => (
@@ -168,7 +169,7 @@ export function AiKeysSection() {
         </button>
       </div>
       <p className="text-xs text-text-muted mb-3">
-        An agent (Claude Code, Claude Desktop, claude.ai) uses Oblihub on your behalf through <code>{mcpUrl()}</code>, never with more rights than yours.
+        An agent (Claude Code, Claude Desktop, claude.ai or any MCP client) uses Oblihub on your behalf through <code>{mcpUrl()}</code>, never with more rights than yours.
       </p>
       {factor && <div className="mb-4"><SecondFactorPanel status={factor} onChange={load} /></div>}
       <AiKeyApprovalsPanel factorLabel={grantable.secondFactor === 'obligate' ? 'Obligate code' : '2FA code'} />

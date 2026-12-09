@@ -3,7 +3,8 @@ import toast from 'react-hot-toast';
 import { KeyRound, X, AlertTriangle } from 'lucide-react';
 import {
   AI_KEY_SCOPES, AI_KEY_PRESETS, AI_KEY_APPROVAL_CATEGORIES, AI_KEY_EXPIRY_DAYS, AI_KEY_DEFAULT_EXPIRY_DAYS,
-  aiKeyPresetScopes, normalizeAiKeyDomain,
+  AI_CONNECTOR_REDIRECT_URIS, AI_CONNECTOR_MAX_REDIRECT_URIS,
+  aiKeyPresetScopes, normalizeAiKeyDomain, normalizeAiConnectorRedirectUri,
   type AiAccessKey, type AiAccessKeyCreated, type AiKeyApprovalCategory, type AiKeyGrantable, type AiKeyPerimeterMode,
   type AiKeyPresetId, type AiKeyScope,
 } from '@oblihub/shared';
@@ -39,6 +40,7 @@ const APPROVAL_LABEL: Record<AiKeyApprovalCategory, string> = {
 };
 
 const input = 'w-full rounded-lg border border-border bg-bg-tertiary px-3 py-2 text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent';
+const linesOf = (s: string) => s.split(/\s+/).map((x) => x.trim()).filter(Boolean);
 const listOf = (s: string) => s.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
 
 interface Props {
@@ -62,6 +64,7 @@ export function AiKeyModal({ grantable, existing, onClose, onCreated, onSaved }:
   const [domainScope, setDomainScope] = useState<AiKeyPerimeterMode>(existing?.domainScope ?? 'selected');
   const [domains, setDomains] = useState((existing?.domains ?? []).join('\n'));
   const [ips, setIps] = useState((existing?.allowedIps ?? []).join('\n'));
+  const [redirects, setRedirects] = useState((existing?.redirectUris ?? AI_CONNECTOR_REDIRECT_URIS).join('\n'));
   const [expiryDays, setExpiryDays] = useState<number>(existing ? -1 : AI_KEY_DEFAULT_EXPIRY_DAYS);
   const [totpCode, setTotpCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -81,6 +84,10 @@ export function AiKeyModal({ grantable, existing, onClose, onCreated, onSaved }:
     if (p.domains === 'pick') setDomainScope('selected');
   };
 
+  const isConnector = (existing?.kind ?? kind) === 'connector';
+  const redirectList = useMemo(() => linesOf(redirects), [redirects]);
+  const badRedirects = useMemo(() => redirectList.filter((u) => !normalizeAiConnectorRedirectUri(u)), [redirectList]);
+  const redirectsDefault = redirectList.length === AI_CONNECTOR_REDIRECT_URIS.length && redirectList.every((u) => AI_CONNECTOR_REDIRECT_URIS.includes(u));
   const badDomains = useMemo(() => listOf(domains).filter((d) => !normalizeAiKeyDomain(d)), [domains]);
   const canProxy = scopes.includes('proxy.manage');
   const canCreate = scopes.includes('stacks.create');
@@ -89,6 +96,10 @@ export function AiKeyModal({ grantable, existing, onClose, onCreated, onSaved }:
   const submit = async () => {
     if (factor === 'none') { toast.error('Enable two-factor authentication first'); return; }
     if (badDomains.length) { toast.error(`Invalid domain: ${badDomains[0]}`); return; }
+    if (isConnector && badRedirects.length) { toast.error(`Invalid redirect URI: ${badRedirects[0]}`); return; }
+    if (isConnector && (redirectList.length === 0 || redirectList.length > AI_CONNECTOR_MAX_REDIRECT_URIS)) {
+      toast.error(`1 to ${AI_CONNECTOR_MAX_REDIRECT_URIS} redirect URIs`); return;
+    }
     const payload = {
       ...(existing ? {} : { kind }),
       name: name.trim(),
@@ -101,6 +112,7 @@ export function AiKeyModal({ grantable, existing, onClose, onCreated, onSaved }:
       domainScope: canProxy ? domainScope : 'selected' as const,
       domains: canProxy && domainScope === 'selected' ? listOf(domains) : [],
       allowedIps: listOf(ips),
+      ...(isConnector ? { redirectUris: redirectsDefault ? null : redirectList } : {}),
       ...(expiryDays === -1 ? {} : { expiresAt: expiryDays ? new Date(Date.now() + expiryDays * 86_400_000).toISOString() : null }),
       totpCode: totpCode.trim(),
     };
@@ -131,7 +143,7 @@ export function AiKeyModal({ grantable, existing, onClose, onCreated, onSaved }:
             <div>
               <span className="text-xs text-text-muted block mb-1">Type</span>
               <div className="flex bg-bg-tertiary rounded-lg p-0.5 w-fit">
-                {([['key', 'Key — Claude Code, any MCP client (Bearer)'], ['connector', 'Connector — claude.ai, Claude Desktop (OAuth)']] as const).map(([k, label]) => (
+                {([['key', 'Key — Claude Code, any MCP client (Bearer)'], ['connector', 'Connector — claude.ai, Claude Desktop, other AI clients (OAuth)']] as const).map(([k, label]) => (
                   <button key={k} type="button" onClick={() => setKind(k)}
                     className={`px-3 py-1 text-xs rounded-md ${kind === k ? 'bg-accent text-white' : 'text-text-muted hover:text-text-primary'}`}>{label}</button>
                 ))}
@@ -259,6 +271,24 @@ export function AiKeyModal({ grantable, existing, onClose, onCreated, onSaved }:
             <div className="flex gap-2 text-xs text-status-pending border border-status-pending/40 rounded-lg p-2">
               <AlertTriangle size={14} className="shrink-0 mt-0.5" />
               Without an address the key works from anywhere, and an open key keeps the strict mode off for every key (addresses outside every key are then not banned at once).
+            </div>
+          )}
+
+          {isConnector && (
+            <div>
+              <div className="flex items-center mb-1">
+                <span className="text-xs text-text-muted">Redirect URIs (where the AI client receives the authorization)</span>
+                {!redirectsDefault && (
+                  <button type="button" onClick={() => setRedirects(AI_CONNECTOR_REDIRECT_URIS.join('\n'))}
+                    className="ml-auto text-[11px] text-accent hover:underline">Reset to Claude</button>
+                )}
+              </div>
+              <textarea className={`${input} font-mono h-24 text-xs`} value={redirects} onChange={(e) => setRedirects(e.target.value)} spellCheck={false} />
+              <p className="text-[11px] text-text-muted mt-1">
+                One per line, compared exactly. Claude's callbacks by default; for another AI client (ChatGPT, Le Chat, LibreChat…), put the
+                callback URL its connector settings show. https only (http on localhost, always allowed). The consent page shows the host the authorization goes to.
+              </p>
+              {badRedirects.length > 0 && <p className="text-[11px] text-status-down mt-1">Invalid: {badRedirects.join(', ')}</p>}
             </div>
           )}
 

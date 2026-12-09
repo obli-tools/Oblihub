@@ -1,7 +1,8 @@
 import crypto from 'crypto';
 import {
   AI_KEY_SCOPES, AI_KEY_SCOPE_NEEDS, AI_KEY_MAX_IPS, AI_KEY_MAX_PER_USER, AI_KEY_MAX_DOMAINS, AI_KEYS_CREATE_PERMISSION,
-  isAiKeyScope, isAiKeyApprovalCategory, normalizeAiKeyDomain,
+  AI_CONNECTOR_REDIRECT_URIS, AI_CONNECTOR_MAX_REDIRECT_URIS,
+  isAiKeyScope, isAiKeyApprovalCategory, normalizeAiKeyDomain, normalizeAiConnectorRedirectUri,
   type AiAccessKey, type AiAccessKeyCreated, type AiKeyApprovalCategory, type AiKeyGrantable, type AiKeyKind,
   type AiKeyPerimeterMode, type AiKeyScope, type AiKeySettings,
 } from '@oblihub/shared';
@@ -31,6 +32,7 @@ export interface KeyRow {
   kind: AiKeyKind;
   oauth_client_id: string | null;
   oauth_secret_hash: string | null;
+  oauth_redirect_uris?: unknown;
   token_hash: string;
   prefix: string;
   scopes: unknown;
@@ -179,6 +181,7 @@ function toKey(row: KeyRow & { username?: string }, l: Links, grantable: AiKeySc
     name: row.name,
     kind: row.kind === 'connector' ? 'connector' : 'key',
     oauthClientId: row.oauth_client_id ?? null,
+    redirectUris: row.kind === 'connector' && Array.isArray(row.oauth_redirect_uris) ? asStrings(row.oauth_redirect_uris) : null,
     prefix: row.prefix,
     scopes,
     inactiveScopes: grantable ? scopes.filter((s) => !grantable.includes(s)) : [],
@@ -216,6 +219,7 @@ export interface KeyInput {
   domainScope?: unknown;
   domains?: unknown;
   allowedIps?: unknown;
+  redirectUris?: unknown;
   expiresAt?: unknown;
 }
 
@@ -230,6 +234,26 @@ export function normalizeIps(v: unknown, field: string, max = AI_KEY_MAX_IPS): s
   }
   if (out.length > max) throw new AppError(400, `At most ${max} addresses in ${field}`);
   return out;
+}
+
+/**
+ * Redirect URIs of a connector. null or the default list → null (follows the default). WHY a
+ * per connector list and not a free field at authorization time: the redirect URI is where the
+ * authorization code goes, so only its owner, with a fresh second factor (create / edit), sets it.
+ */
+export function normalizeRedirectUris(v: unknown): string[] | null {
+  if (v == null) return null;
+  if (!Array.isArray(v)) throw new AppError(400, 'redirectUris must be a list of URLs');
+  const out: string[] = [];
+  for (const raw of v) {
+    const uri = normalizeAiConnectorRedirectUri(raw);
+    if (!uri) throw new AppError(400, `Invalid redirect URI (https, no user info, no #fragment; http only on localhost): ${String(raw).slice(0, 120)}`);
+    if (!out.includes(uri)) out.push(uri);
+  }
+  if (out.length === 0) throw new AppError(400, 'Give at least one redirect URI (or reset to the default)');
+  if (out.length > AI_CONNECTOR_MAX_REDIRECT_URIS) throw new AppError(400, `At most ${AI_CONNECTOR_MAX_REDIRECT_URIS} redirect URIs`);
+  const isDefault = out.length === AI_CONNECTOR_REDIRECT_URIS.length && out.every((u) => AI_CONNECTOR_REDIRECT_URIS.includes(u));
+  return isDefault ? null : out;
 }
 
 const mode = (v: unknown, field: string): AiKeyPerimeterMode => {
@@ -253,6 +277,8 @@ interface Normalized {
   engineScope: AiKeyPerimeterMode; engineIds: number[];
   domainScope: AiKeyPerimeterMode; domains: string[];
   allowedIps: string[];
+  /** Connector only (null = the default list, Claude's callbacks). */
+  redirectUris: string[] | null;
   expiresAt: Date | null;
 }
 
@@ -330,6 +356,9 @@ async function normalize(c: CreatorState, input: KeyInput, base?: Normalized): P
     throw new AppError(400, 'An allowed address (IP or CIDR) is required for AI access keys');
   }
 
+  let redirectUris = base?.redirectUris ?? null;
+  if (input.redirectUris !== undefined) redirectUris = normalizeRedirectUris(input.redirectUris);
+
   let expiresAt = base?.expiresAt ?? null;
   if (input.expiresAt !== undefined) {
     if (input.expiresAt === null) expiresAt = null;
@@ -340,7 +369,7 @@ async function normalize(c: CreatorState, input: KeyInput, base?: Normalized): P
     }
   }
 
-  return { name, scopes, approvals, stackScope, stackIds, engineScope, engineIds, domainScope, domains, allowedIps, expiresAt };
+  return { name, scopes, approvals, stackScope, stackIds, engineScope, engineIds, domainScope, domains, allowedIps, redirectUris, expiresAt };
 }
 
 async function writeLinks(trx: typeof db, keyId: number, n: Normalized): Promise<void> {
@@ -389,6 +418,7 @@ export const aiKeysService = {
 
     if (input.kind !== undefined && input.kind !== 'key' && input.kind !== 'connector') throw new AppError(400, "kind must be 'key' or 'connector'");
     const connector = input.kind === 'connector' ? generateConnectorClient() : null;
+    if (!connector && n.redirectUris) throw new AppError(400, 'Redirect URIs are only for a connector');
 
     const created = await db.transaction(async (trx) => {
       // Placeholder hash first: the id is part of the key. A connector keeps it: it has no bearer
@@ -396,6 +426,7 @@ export const aiKeysService = {
       const [row] = await trx('ai_access_keys').insert({
         user_id: userId, name: n.name, token_hash: crypto.randomBytes(32).toString('hex'), prefix: connector ? connector.clientId : 'ohk_pending',
         kind: connector ? 'connector' : 'key', oauth_client_id: connector?.clientId ?? null, oauth_secret_hash: connector?.secretHash ?? null,
+        oauth_redirect_uris: connector && n.redirectUris ? JSON.stringify(n.redirectUris) : null,
         scopes: JSON.stringify(n.scopes), approvals: JSON.stringify(n.approvals),
         stack_scope: n.stackScope, engine_scope: n.engineScope, domain_scope: n.domainScope, domains: JSON.stringify(n.domains),
         allowed_ips: JSON.stringify(n.allowedIps), obligate_mfa_epoch: mfaEpoch, expires_at: n.expiresAt,
@@ -427,9 +458,10 @@ export const aiKeysService = {
       stackScope: current.stackScope, stackIds: current.stackIds,
       engineScope: current.engineScope, engineIds: current.engineIds,
       domainScope: current.domainScope, domains: current.domains,
-      allowedIps: current.allowedIps, expiresAt: current.expiresAt ? new Date(current.expiresAt) : null,
+      allowedIps: current.allowedIps, redirectUris: current.redirectUris, expiresAt: current.expiresAt ? new Date(current.expiresAt) : null,
     };
     const n = await normalize(c, input, base);
+    if (current.kind !== 'connector' && n.redirectUris) throw new AppError(400, 'Redirect URIs are only for a connector');
     if (n.name !== current.name && (await db('ai_access_keys').where({ user_id: userId, name: n.name }).whereNull('revoked_at').whereNot({ id }).first('id'))) {
       throw new AppError(409, 'A key with this name already exists');
     }
@@ -438,6 +470,7 @@ export const aiKeysService = {
         name: n.name, scopes: JSON.stringify(n.scopes), approvals: JSON.stringify(n.approvals),
         stack_scope: n.stackScope, engine_scope: n.engineScope, domain_scope: n.domainScope, domains: JSON.stringify(n.domains),
         allowed_ips: JSON.stringify(n.allowedIps), expires_at: n.expiresAt, updated_at: new Date(),
+        ...(current.kind === 'connector' ? { oauth_redirect_uris: n.redirectUris ? JSON.stringify(n.redirectUris) : null } : {}),
         ...(mfaEpoch !== null ? { obligate_mfa_epoch: mfaEpoch } : {}),
       });
       await writeLinks(trx as unknown as typeof db, id, n);
