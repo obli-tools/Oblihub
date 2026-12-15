@@ -16,7 +16,8 @@ import { ipMatcher, isInfraIp, normalizeIp } from './ipEntries';
 // The bans are Oblihub's common ones (banService, source 'ai-keys'): listed and lifted in Bans,
 // written to the nginx ban_map (an address banned here is refused by every proxy host too), pushed
 // to Obliguard by banService (fire and forget; Obliguard must list 'oblihub' in ALLOWED_SOURCE_APPS).
-// Never banned: infrastructure addresses (isInfraIp) and the admin's "never ban" list.
+// Never banned: infrastructure addresses (isInfraIp), the admin's "never ban" list and the global
+// ban whitelist (banWhitelist.service, Bans page).
 
 export const SETTINGS_KEYS = {
   forceIp: 'ai_keys_force_ip',
@@ -87,7 +88,9 @@ class KeyBans {
   }
 
   async exempt(ip: string): Promise<boolean> {
-    return isInfraIp(ip) || (await this.neverBanMatch(ip));
+    if (isInfraIp(ip) || (await this.neverBanMatch(ip))) return true;
+    const { banWhitelistService } = await import('../banWhitelist.service');
+    return banWhitelistService.isWhitelisted(ip);
   }
 
   async isBanned(ip: string): Promise<boolean> {

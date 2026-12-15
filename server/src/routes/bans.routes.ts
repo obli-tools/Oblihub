@@ -10,6 +10,9 @@ router.use(requireAuth);
 // read-only list — same principle as the /bans page: on-call responders should see the ban
 // history without needing full proxy perms.
 router.get('/bans',                     requirePermission('proxy.view'),   banController.list);
+// Global ban whitelist (never banned, any source). Before '/bans/:id' for readability; no clash (GET/PUT).
+router.get('/bans/whitelist',           requirePermission('proxy.view'),   banController.getWhitelist);
+router.put('/bans/whitelist',           requirePermission('proxy.manage'), banController.replaceWhitelist);
 router.post('/bans',                    requirePermission('proxy.manage'), banController.createManual);
 router.delete('/bans/:id',              requirePermission('proxy.manage'), banController.unban);
 

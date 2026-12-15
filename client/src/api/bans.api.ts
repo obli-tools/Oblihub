@@ -1,5 +1,5 @@
 import apiClient from './client';
-import type { ApiResponse, BannedIp, HoneypotPath } from '@oblihub/shared';
+import type { ApiResponse, BannedIp, BanWhitelistEntry, HoneypotPath } from '@oblihub/shared';
 
 export const bansApi = {
   async list(opts?: { activeOnly?: boolean; sourceType?: string; hostId?: number }): Promise<BannedIp[]> {
@@ -17,6 +17,15 @@ export const bansApi = {
   },
   async unban(id: number): Promise<void> {
     await apiClient.delete(`/bans/${id}`);
+  },
+  async getWhitelist(): Promise<BanWhitelistEntry[]> {
+    const res = await apiClient.get<ApiResponse<BanWhitelistEntry[]>>('/bans/whitelist');
+    return res.data.data!;
+  },
+  /** Replaces the whole list; the server lifts the active bans it now covers. */
+  async saveWhitelist(entries: BanWhitelistEntry[]): Promise<{ entries: BanWhitelistEntry[]; lifted: number }> {
+    const res = await apiClient.put<ApiResponse<{ entries: BanWhitelistEntry[]; lifted: number }>>('/bans/whitelist', { entries });
+    return res.data.data!;
   },
 };
 

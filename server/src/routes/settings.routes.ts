@@ -26,7 +26,8 @@ const MASKED_KEYS = new Set(['obligate_api_key', OBLIGATE_INBOUND_SECRET_KEY]);
 // Read-only fact added to GET for the Obligate SSO section (the environment
 // overrides the Settings value). Never written back.
 const OBLIGATE_INBOUND_SECRET_ENV_KEY = 'obligate_inbound_secret_env';
-const READ_ONLY_KEYS = new Set([OBLIGATE_INBOUND_SECRET_ENV_KEY]);
+// ban_whitelist: written only by PUT /api/bans/whitelist (validated, lifts the bans it covers).
+const READ_ONLY_KEYS = new Set([OBLIGATE_INBOUND_SECRET_ENV_KEY, 'ban_whitelist']);
 
 // Former "client id mode" setting (raw | sha256) and its read-only facts
 // (…_effective, …_env): the browser-facing client_id is now always the public

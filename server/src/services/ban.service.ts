@@ -1,6 +1,7 @@
 import { db } from '../db';
 import { logger } from '../utils/logger';
 import { geoipService } from './geoip.service';
+import { banWhitelistService } from './banWhitelist.service';
 import type { BannedIp, BanSourceType } from '@oblihub/shared';
 
 /**
@@ -95,6 +96,7 @@ export const banService = {
   },
 
   async isBanned(ip: string): Promise<boolean> {
+    if (await banWhitelistService.isWhitelisted(ip)) return false;
     const row = await db('banned_ips').where({ ip, is_active: true }).first();
     if (!row) return false;
     if (row.banned_until && new Date(row.banned_until as Date) < new Date()) return false;
@@ -112,6 +114,11 @@ export const banService = {
   async create(args: CreateBanArgs): Promise<BannedIp | null> {
     if (isPrivateIp(args.ip)) {
       logger.debug({ ip: args.ip }, 'banService.create: ignoring private/link-local IP');
+      return null;
+    }
+    // Global whitelist: never banned, whatever the source (honeypot, manual, AI keys…).
+    if (await banWhitelistService.isWhitelisted(args.ip)) {
+      logger.info({ ip: args.ip, source: args.sourceType, reason: args.reason }, 'banService.create: whitelisted address, not banned');
       return null;
     }
     const now = new Date();
@@ -239,6 +246,9 @@ export const banService = {
       .where({ is_active: true })
       .where(function () { this.whereNull('banned_until').orWhere('banned_until', '>', now); })
       .select('ip');
-    return rows.map(r => r.ip as string);
+    // A ban that predates a whitelist entry is lifted when the list is saved; this filter is the
+    // safety net (e.g. a row re-activated by a race) so nginx never refuses a whitelisted address.
+    const whitelisted = await banWhitelistService.matcher();
+    return rows.map(r => r.ip as string).filter(ip => !whitelisted(ip));
   },
 };

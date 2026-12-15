@@ -1254,6 +1254,12 @@ export interface WorkflowRun {
 
 export type BanSourceType = 'honeypot-path' | 'honeypot-acl' | 'manual' | 'obliguard-sync' | 'ai-keys';
 
+/** Global ban whitelist entry: an address or CIDR range that is never banned, by any source. */
+export interface BanWhitelistEntry {
+  entry: string;
+  note: string;
+}
+
 export interface BannedIp {
   id: number;
   ip: string;

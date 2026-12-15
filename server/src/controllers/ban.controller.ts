@@ -4,6 +4,8 @@ import { honeypotService } from '../services/honeypot.service';
 import { obliguardHubService } from '../services/obliguardHub.service';
 import { nginxService } from '../services/nginx.service';
 import { AppError } from '../middleware/errorHandler';
+import { banWhitelistService } from '../services/banWhitelist.service';
+import { logger } from '../utils/logger';
 import type { BanSourceType } from '@oblihub/shared';
 
 export const banController = {
@@ -33,6 +35,9 @@ export const banController = {
       const session = req.session as { userId?: number };
       const { ip, reason, banDurationSeconds } = req.body as { ip: string; reason?: string; banDurationSeconds?: number | null };
       if (!ip) throw new AppError(400, 'ip required');
+      if (await banWhitelistService.isWhitelisted(ip)) {
+        throw new AppError(400, 'This address is in the ban whitelist: remove it from the whitelist first');
+      }
       const ban = await banService.create({
         ip, reason, sourceType: 'manual',
         banDurationSeconds: banDurationSeconds ?? null,
@@ -41,6 +46,23 @@ export const banController = {
       if (!ban) throw new AppError(400, 'Cannot ban a private / link-local IP');
       await nginxService.writeBanMap().catch(() => {});
       res.json({ success: true, data: ban });
+    } catch (err) { next(err); }
+  },
+
+  async getWhitelist(_req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      res.json({ success: true, data: await banWhitelistService.list() });
+    } catch (err) { next(err); }
+  },
+
+  /** Replace the whole list; lifts the active bans it now covers. */
+  async replaceWhitelist(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { entries } = (req.body ?? {}) as { entries?: unknown };
+      const result = await banWhitelistService.replace(entries);
+      const session = req.session as { userId?: number };
+      logger.info({ userId: session.userId, count: result.entries.length, lifted: result.lifted }, 'Ban whitelist updated');
+      res.json({ success: true, data: result });
     } catch (err) { next(err); }
   },
 };

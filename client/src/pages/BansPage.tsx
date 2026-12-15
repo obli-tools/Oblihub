@@ -1,8 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Ban, RefreshCw, Trash2, Plus, Search, Globe, Shield, AlertTriangle, KeyRound } from 'lucide-react';
+import { Ban, RefreshCw, Trash2, Plus, Search, Globe, Shield, AlertTriangle, KeyRound, ShieldCheck, X } from 'lucide-react';
 import toast from 'react-hot-toast';
-import type { BannedIp, BanSourceType } from '@oblihub/shared';
+import type { BannedIp, BanSourceType, BanWhitelistEntry } from '@oblihub/shared';
 import { bansApi } from '@/api/bans.api';
+
+/** Server message of an axios error, else a fallback. */
+function apiError(err: unknown, fallback: string): string {
+  const data = (err as { response?: { data?: { error?: string; message?: string } } })?.response?.data;
+  return data?.error || data?.message || fallback;
+}
 
 /**
  * Bans management page. Shows the current wall of banned IPs — the visible surface of the
@@ -21,6 +27,25 @@ export function BansPage() {
   const [creating, setCreating] = useState(false);
   const [newIp, setNewIp] = useState('');
   const [newReason, setNewReason] = useState('');
+  const [whitelist, setWhitelist] = useState<BanWhitelistEntry[]>([]);
+  const [editingWhitelist, setEditingWhitelist] = useState(false);
+
+  const loadWhitelist = async () => {
+    try { setWhitelist(await bansApi.getWhitelist()); } catch { /* shown empty; the editor reloads */ }
+  };
+  useEffect(() => { loadWhitelist(); }, []);
+
+  /** Add one address to the whitelist (lifts its ban server side). */
+  const whitelistIp = async (ip: string) => {
+    if (!confirm(`Add ${ip} to the ban whitelist? It will be unbanned and never banned again, by any source.`)) return;
+    try {
+      const current = await bansApi.getWhitelist();
+      const res = await bansApi.saveWhitelist([...current, { entry: ip, note: 'Whitelisted from the Bans page' }]);
+      setWhitelist(res.entries);
+      toast.success(res.lifted ? `${ip} whitelisted, ${res.lifted} ban lifted` : `${ip} whitelisted`);
+      await load();
+    } catch (err) { toast.error(apiError(err, 'Whitelist update failed')); }
+  };
 
   const load = async () => {
     try {
@@ -59,7 +84,7 @@ export function BansPage() {
       toast.success('IP banned');
       setCreating(false); setNewIp(''); setNewReason('');
       await load();
-    } catch (err) { toast.error(err instanceof Error ? err.message : 'Ban failed'); }
+    } catch (err) { toast.error(apiError(err, 'Ban failed')); }
   };
 
   return (
@@ -69,6 +94,10 @@ export function BansPage() {
           <Ban size={20} /> Banned IPs
         </h1>
         <div className="flex items-center gap-2">
+          <button onClick={() => setEditingWhitelist(true)} className="flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg border border-border text-text-secondary hover:bg-bg-hover"
+            title="Addresses and ranges that are never banned, by any source">
+            <ShieldCheck size={14} /> Whitelist{whitelist.length > 0 && <span className="text-text-muted">({whitelist.length})</span>}
+          </button>
           <button onClick={() => setCreating(true)} className="flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg bg-accent text-white hover:bg-accent-hover">
             <Plus size={14} /> Ban IP
           </button>
@@ -161,11 +190,16 @@ export function BansPage() {
                         : <span className="text-[10px] text-text-muted">-</span>}
                     </td>
                     <td className="py-1.5 px-3 text-right">
-                      {b.isActive && (
-                        <button onClick={() => unban(b.id)} className="p-1 rounded text-text-muted hover:text-status-up" title="Unban">
-                          <Trash2 size={12} />
+                      <div className="inline-flex items-center gap-0.5">
+                        <button onClick={() => whitelistIp(b.ip)} className="p-1 rounded text-text-muted hover:text-status-up" title="Unban and add to the whitelist (never banned again)">
+                          <ShieldCheck size={12} />
                         </button>
-                      )}
+                        {b.isActive && (
+                          <button onClick={() => unban(b.id)} className="p-1 rounded text-text-muted hover:text-status-up" title="Unban">
+                            <Trash2 size={12} />
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -203,6 +237,85 @@ export function BansPage() {
           </div>
         </div>
       )}
+
+      {editingWhitelist && (
+        <WhitelistModal
+          onClose={() => setEditingWhitelist(false)}
+          onSaved={async (entries) => { setWhitelist(entries); setEditingWhitelist(false); await load(); }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Edit the global ban whitelist: one row per address / CIDR range, with an optional note. */
+function WhitelistModal({ onClose, onSaved }: { onClose: () => void; onSaved: (entries: BanWhitelistEntry[]) => void }) {
+  const [rows, setRows] = useState<BanWhitelistEntry[] | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    bansApi.getWhitelist()
+      .then(list => setRows(list.length ? list : [{ entry: '', note: '' }]))
+      .catch(err => { toast.error(apiError(err, 'Failed to load the whitelist')); onClose(); });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const update = (i: number, patch: Partial<BanWhitelistEntry>) =>
+    setRows(r => r && r.map((row, j) => (j === i ? { ...row, ...patch } : row)));
+
+  const save = async () => {
+    if (!rows) return;
+    setSaving(true);
+    try {
+      const res = await bansApi.saveWhitelist(rows.filter(r => r.entry.trim()));
+      toast.success(res.lifted ? `Whitelist saved — ${res.lifted} active ban${res.lifted > 1 ? 's' : ''} lifted` : 'Whitelist saved');
+      onSaved(res.entries);
+    } catch (err) { toast.error(apiError(err, 'Save failed')); }
+    finally { setSaving(false); }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-start justify-center pt-16 bg-black/50" onClick={onClose}>
+      <div className="rounded-xl border border-border bg-bg-primary w-full max-w-2xl shadow-xl" onClick={e => e.stopPropagation()}>
+        <div className="px-6 py-4 border-b border-border">
+          <h2 className="text-sm font-semibold text-text-primary flex items-center gap-2"><ShieldCheck size={16} /> Ban whitelist</h2>
+          <p className="text-[11px] text-text-muted mt-1">
+            These addresses are never banned — not by the honeypot, an access list, a manual ban or the AI access keys.
+            Saving lifts the active bans they cover (also on Obliguard). Exact address or CIDR range, IPv4 or IPv6.
+            Private and loopback addresses are never banned anyway.
+          </p>
+        </div>
+        <div className="p-6 space-y-2 max-h-[60vh] overflow-y-auto">
+          {!rows ? (
+            <div className="flex justify-center py-6"><div className="h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" /></div>
+          ) : (
+            <>
+              {rows.map((row, i) => (
+                <div key={i} className="flex items-center gap-2">
+                  <input value={row.entry} onChange={e => update(i, { entry: e.target.value })} placeholder="203.0.113.7 or 203.0.113.0/24"
+                    spellCheck={false}
+                    className="w-56 rounded-lg border border-border bg-bg-tertiary px-3 py-1.5 text-sm text-text-primary font-mono" />
+                  <input value={row.note} onChange={e => update(i, { note: e.target.value })} placeholder="Note (who / why)" maxLength={200}
+                    className="flex-1 rounded-lg border border-border bg-bg-tertiary px-3 py-1.5 text-sm text-text-primary" />
+                  <button onClick={() => setRows(r => r && r.filter((_, j) => j !== i))} className="p-1 rounded text-text-muted hover:text-status-down" title="Remove">
+                    <X size={14} />
+                  </button>
+                </div>
+              ))}
+              <button onClick={() => setRows(r => [...(r ?? []), { entry: '', note: '' }])}
+                className="flex items-center gap-1 text-xs text-accent hover:underline">
+                <Plus size={12} /> Add an address
+              </button>
+            </>
+          )}
+        </div>
+        <div className="px-6 py-4 border-t border-border flex justify-end gap-2">
+          <button onClick={onClose} className="px-4 py-1.5 text-sm rounded-lg border border-border text-text-secondary hover:bg-bg-hover">Cancel</button>
+          <button onClick={save} disabled={!rows || saving} className="px-4 py-1.5 text-sm rounded-lg bg-accent text-white hover:bg-accent-hover disabled:opacity-50">
+            {saving ? 'Saving…' : 'Save'}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
