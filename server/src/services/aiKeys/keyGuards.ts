@@ -85,6 +85,17 @@ export async function runGuard(guard: KeyGuard, req: Request, k: AiKeyContext, p
     case 'container': return containerTarget(k, params[0], 'any');
     case 'container-console': return containerTarget(k, params[0], 'console');
     case 'stack': return stackTarget(k, params[0]);
+    case 'stack-resources': {
+      await stackTarget(k, params[0]);
+      const row = await db('stacks').where({ id: params[0] }).first('compose_project', 'resource_limits') as
+        { compose_project: string | null; resource_limits: unknown } | undefined;
+      if (!row?.compose_project) refuse(403, 'An access key cannot set limits on the Standalone stack: they would apply to every container without a compose project');
+      const raw = row!.resource_limits;
+      const stored = (typeof raw === 'string' ? JSON.parse(raw) : raw) as { mps?: unknown } | null;
+      const { isDeepStrictEqual } = await import('node:util');
+      if (!isDeepStrictEqual(body.mps ?? null, stored?.mps ?? null)) refuse(403, 'An access key cannot change the MPS settings');
+      return;
+    }
     case 'stack-param':
       if (!k.fullAdmin && !(await teamAccess(k.userId, 'stack', params[0]))) refuse(404, 'Stack not found');
       return;

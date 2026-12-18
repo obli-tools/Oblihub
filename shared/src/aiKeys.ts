@@ -17,7 +17,7 @@ export const AI_KEY_SCOPES = [
   'updates.run',    // check, pull, update
   'stacks.power',   // start / stop / restart / sleep / wake
   'stacks.deploy',  // deploy / redeploy / pull / rollback a managed stack
-  'compose.write',  // edit the compose file and .env of a managed stack, git-pull
+  'compose.write',  // edit the compose file and .env of a managed stack, git-pull; limits and priority of a stack
   'stacks.create',  // create managed stacks (they join the key)
   'stacks.delete',  // down / delete a stack — ALWAYS a human approval
   'console',        // one-shot exec + interactive shell in a container

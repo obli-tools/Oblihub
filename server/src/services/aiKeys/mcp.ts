@@ -115,7 +115,36 @@ async function callApi(env: ToolEnv, method: string, path: string, query?: Recor
     const err = (json && typeof json === 'object' ? (json as { error?: unknown }).error : null) ?? text;
     throw new ToolError(`${res.status}: ${String(err).slice(0, 800)}`);
   }
+  // A resources Save answers with the stack AND what was applied: keep both.
+  if (json && typeof json === 'object' && 'data' in json && 'apply' in json) return { stack: json.data, apply: json.apply };
   return json && typeof json === 'object' && 'data' in (json as object) ? (json as { data: unknown }).data : json;
+}
+
+/** The REST fields set_stack_resources changes. Types are refused here: the route clamps or drops what it does not understand. */
+export function resourceChange(a: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const put = (arg: string, field: string, ok: (v: unknown) => boolean, what: string) => {
+    if (!(arg in a) || a[arg] === undefined) return;
+    if (!ok(a[arg])) throw new ToolError(`${arg} must be ${what}`);
+    out[field] = a[arg];
+  };
+  const within = (min: number, max: number, int: boolean) => (v: unknown) =>
+    v === null || (typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max && (!int || Number.isInteger(v)));
+  const among = (values: readonly unknown[]) => (v: unknown) => values.includes(v);
+  const PRIORITIES = ['critical', 'normal', 'opportunistic'];
+  const SIGNALS = ['nginx-traffic', 'gpu-util', 'nginx-and-gpu', 'gpu-only', null];
+  put('priority', 'priority', among(PRIORITIES), PRIORITIES.join(', '));
+  put('yields_to_stack_ids', 'yieldsToStackIds', (v) => v === null || (Array.isArray(v) && v.length <= 200 && v.every((n) => Number.isSafeInteger(n) && n > 0)), 'a list of stack ids, or null');
+  put('idle_timeout_sec', 'yieldIdleTimeoutSeconds', within(1, 86400, true), 'an integer from 1 to 86400, or null');
+  put('yield_mode', 'yieldMode', among(['stop', 'pause', null]), 'stop, pause or null');
+  put('activity_signal', 'yieldSignalSource', among(SIGNALS), SIGNALS.map(String).join(', '));
+  put('per_gpu', 'yieldPerGpu', (v) => typeof v === 'boolean', 'true or false');
+  put('traffic_window_sec', 'yieldArmSeconds', within(10, 86400, true), 'an integer from 10 to 86400, or null');
+  put('visible_gpu_ids', 'visibleGpuIds', (v) => v === null || (Array.isArray(v) && v.length <= 64 && v.every((g) => typeof g === 'string')), 'a list of GPU indexes or uuids (strings), or null');
+  put('cpu_percent', 'cpuPercent', within(0, 100, false), 'a number from 0 to 100, or null');
+  put('ram_percent', 'ramPercent', within(0, 100, false), 'a number from 0 to 100, or null');
+  if (!Object.keys(out).length) throw new ToolError('Give at least one setting to change');
+  return out;
 }
 
 /** A container of the key, re-checked (the console tools keep a shell open across requests). */
@@ -283,6 +312,40 @@ const TOOLS: ToolDef[] = [
     run: (env, a) => {
       const action = oneOf(a, 'action', ['deploy', 'redeploy', 'stop', 'rollback'] as const);
       return callApi(env, 'POST', `/managed-stacks/${intArg(a, 'managed_stack_id')}/${action}`, undefined, action === 'rollback' ? { gitRef: strArg(a, 'git_ref', 200) } : {});
+    },
+  },
+
+  // ── Limits and priority ──
+  {
+    name: 'get_stack_resources', title: 'Limits and priority', scope: 'stacks.read', readOnly: true,
+    description: 'Limits and priority settings of a stack, the GPUs of its engine, and the Critical stacks it may yield to.',
+    inputSchema: obj({ stack_id: STACK }, ['stack_id']), run: (env, a) => callApi(env, 'GET', `/stacks/${intArg(a, 'stack_id')}/resources`),
+  },
+  {
+    name: 'set_stack_resources', title: 'Set limits and priority', scope: 'compose.write', readOnly: false,
+    description: 'Change the priority settings and limits of a stack; what you omit keeps its value, null clears it. yields_to_stack_ids replaces the whole list. '
+      + 'Changing only yields_to_stack_ids, activity_signal, per_gpu, traffic_window_sec, idle_timeout_sec or yield_mode touches no container (effective within 30 s). '
+      + 'Changing priority, visible_gpu_ids or a cap may RECREATE the containers of the stack: not while a job runs. See "Priorities" in get_guide.',
+    inputSchema: obj({
+      stack_id: STACK,
+      priority: { type: 'string', enum: ['critical', 'normal', 'opportunistic'] },
+      yields_to_stack_ids: { type: ['array', 'null'], items: { type: 'integer' }, description: 'Opportunistic stack: the Critical stacks it makes room for (whole list)' },
+      idle_timeout_sec: { type: ['integer', 'null'], description: 'Opportunistic stack: resumes after the Critical stacks were quiet this long (1-86400, default 30)' },
+      yield_mode: { type: ['string', 'null'], enum: ['stop', 'pause', null], description: 'Opportunistic stack: stop frees the VRAM, pause keeps it' },
+      activity_signal: { type: ['string', 'null'], enum: ['nginx-traffic', 'gpu-util', 'nginx-and-gpu', 'gpu-only', null], description: 'Critical stack: what counts as activity (gpu-util = traffic OR GPU)' },
+      per_gpu: { type: 'boolean', description: 'Critical stack, nginx-and-gpu / gpu-only: only the stacks of the GPU in use yield' },
+      traffic_window_sec: { type: ['integer', 'null'], description: 'nginx-and-gpu: how long traffic keeps GPU work counting (10-86400, default 600)' },
+      visible_gpu_ids: { type: ['array', 'null'], items: { type: 'string' }, description: 'GPU indexes or uuids; null = no restriction, [] = none' },
+      cpu_percent: { type: ['number', 'null'], description: 'Cap, 0-100 % of the engine' },
+      ram_percent: { type: ['number', 'null'], description: 'Cap, 0-100 % of the engine' },
+    }, ['stack_id']),
+    run: async (env, a) => {
+      const id = intArg(a, 'stack_id');
+      const change = resourceChange(a);
+      const stack = await callApi(env, 'GET', `/stacks/${id}`) as { resourceLimits?: Record<string, unknown> | null };
+      const before = stack.resourceLimits ?? { priority: 'normal' };
+      const out = await callApi(env, 'PUT', `/stacks/${id}/resources`, undefined, { ...before, ...change }) as { stack: { resourceLimits: unknown }; apply: unknown };
+      return { before, saved: out.stack.resourceLimits, apply: out.apply };
     },
   },
 

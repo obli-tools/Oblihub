@@ -26,6 +26,7 @@ export type KeyGuard =
   | 'managed-stack'      // managed stack id in the path: inside the key, not Oblihub's own
   | 'managed-update'     // managed-stack + no rename / engine move, compose checked (composeGuard)
   | 'managed-create'     // engine inside the key, compose checked
+  | 'stack-resources'    // stack + not Standalone, MPS settings left as stored
   | 'stack-param'        // stack id in the path (proxy by stack): inside the key
   | 'quick-setup'        // proxy host towards a container of the key, domains under its domains
   | 'proxy-created';     // a proxy host the key created
@@ -83,6 +84,9 @@ export const KEY_ROUTES: KeyRoute[] = [
   r('POST', `/managed-stacks/${ID}/redeploy`, 'stacks.deploy', { guard: 'managed-stack', approval: 'deploy' }),
   r('POST', `/managed-stacks/${ID}/stop`, 'stacks.deploy', { guard: 'managed-stack', approval: 'deploy' }),
   r('POST', `/managed-stacks/${ID}/rollback`, 'stacks.deploy', { guard: 'managed-stack', approval: 'deploy' }),
+
+  // ── Limits and priority (same permission as the compose: stacks.manage) ──
+  r('PUT', `/stacks/${ID}/resources`, 'compose.write', { guard: 'stack-resources', approval: 'compose' }),
 
   // ── Compose / .env ──
   r('PUT', `/managed-stacks/${ID}`, 'compose.write', { guard: 'managed-update', approval: 'compose' }),

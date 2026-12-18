@@ -89,6 +89,25 @@ function rowToHistory(row: HistoryRow): UpdateHistoryEntry {
   };
 }
 
+const DB_BACK_TIMEOUT_MS = 60_000;
+
+/** Resolves as soon as the database answers; gives up (and lets the next query fail) after 60 s. */
+async function waitForDatabaseBack(): Promise<void> {
+  const deadline = Date.now() + DB_BACK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      await db.raw('select 1');
+      return;
+    } catch (err) {
+      if (Date.now() >= deadline) {
+        logger.warn({ err: err instanceof Error ? err.message : String(err) }, 'Database still unreachable after a container update');
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+}
+
 export const updateService = {
   /**
    * Check all containers in a stack for updates.
@@ -207,8 +226,18 @@ export const updateService = {
 
     logger.info({ stackId, stackName: stack.name, count: toUpdate.length }, 'Updating stack...');
 
-    for (const container of toUpdate) {
-      await this.updateContainer(container.id, stackId, triggeredBy);
+    // Oblihub's own server last: its update exits this process, so anything after it was never done.
+    const selfId = dockerService.getSelfContainerId();
+    const ordered = [...toUpdate].sort((a, b) => Number(a.dockerId === selfId) - Number(b.dockerId === selfId));
+    for (const container of ordered) {
+      try {
+        await this.updateContainer(container.id, stackId, triggeredBy);
+      } catch (err) {
+        // One container must not stop the others: the caller ignores the rejection, so a stack used to
+        // stay half updated (new client, old server) without a word in the log.
+        logger.error({ stackId, containerId: container.id, containerName: container.containerName, err }, 'Container update aborted — continuing with the rest of the stack');
+        await waitForDatabaseBack();
+      }
     }
 
     await stackService.markUpdated(stackId);
@@ -379,6 +408,8 @@ export const updateService = {
         container.engineId,
         { preserveState },
       );
+      // That container may be Oblihub's own PostgreSQL: the writes below would hit a database still starting.
+      await waitForDatabaseBack();
 
       // 3. Get new digest
       const newDigest = await dockerService.getLocalDigest(`${container.image}:${container.imageTag}`, container.engineId);

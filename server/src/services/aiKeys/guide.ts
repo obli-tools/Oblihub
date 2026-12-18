@@ -32,6 +32,23 @@ containers through its reverse proxy (**proxy hosts**, with Let's Encrypt certif
    change it and keep a way back (the previous compose is in \`get_deploy_history\`; rollback).
 5. Check the result (logs, state), then report what you found, what you changed, what is left.
 
+## Priorities (a stack that makes room for another)
+- A **Critical** stack is watched; an **Opportunistic** stack stops while one of the Critical stacks
+  in its \`yields_to_stack_ids\` works, and resumes after \`idle_timeout_sec\` of quiet. The link is
+  set on the Opportunistic stack, the activity signal on the Critical one.
+- \`get_stack_resources\` then \`set_stack_resources\` (right compose.write). Signals: \`nginx-traffic\`
+  (proxied requests), \`gpu-util\` (traffic OR GPU), \`nginx-and-gpu\` (GPU work that follows traffic),
+  \`gpu-only\` (GPU work alone: jobs that do not come through the proxy). \`per_gpu\` (last two): only
+  the stacks of the GPU in use yield.
+- GPU work = the stack's own processes above 20 % of a GPU, read every 2 s, decided every 5 s. A
+  loaded but idle model does not count. A job with quiet phases longer than the idle timeout lets the
+  Opportunistic stack resume in the middle: raise the timeout above its longest quiet phase.
+- Oblihub resumes only what it stopped itself. A container stopped by hand before the Critical stack
+  started working stays stopped, and if you start it by hand meanwhile it runs until the next
+  quiet-to-busy change.
+- Yield settings touch no container. A change of priority, visible GPUs or caps may recreate the
+  stack's containers: check that no job runs first, and tell the human.
+
 ## Deploying something new (when the key may create stacks)
 1. \`list_engines\`: where you may create. \`create_managed_stack\` (name, compose, .env). Generate
    strong random secrets yourself in the .env (passwords, keys) and never print them back in clear.

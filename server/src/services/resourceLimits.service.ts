@@ -256,6 +256,31 @@ export function isInertLimits(limits: ResourceLimits): boolean {
     && !limits.mps?.enabled;
 }
 
+const WATCHDOG_ONLY_KEYS: ReadonlySet<string> = new Set([
+  'yieldsToStackIds', 'yieldSignalSource', 'yieldPerGpu', 'yieldArmSeconds', 'yieldIdleTimeoutSeconds', 'yieldMode',
+]);
+
+/**
+ * True when a Save only changes what the priority watchdog and the GPU poller read from the database.
+ * Nothing of it reaches a container, while a compose apply also brings in whatever else is pending in
+ * the compose file: changing a timeout could recreate a container in the middle of its job.
+ * An identical Save is not one: it stays the way to retry an apply that failed.
+ */
+export function onlyWatchdogSettingsChanged(prev: ResourceLimits | null, next: ResourceLimits): boolean {
+  if (!prev) return false;
+  const a = prev as unknown as Record<string, unknown>;
+  const b = next as unknown as Record<string, unknown>;
+  // Absent, null and false (yieldPerGpu) are the same setting.
+  const norm = (v: unknown) => JSON.stringify(v === undefined || v === false ? null : v);
+  let changed = false;
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (norm(a[key]) === norm(b[key])) continue;
+    if (!WATCHDOG_ONLY_KEYS.has(key)) return false;
+    changed = true;
+  }
+  return changed;
+}
+
 export interface EngineCapacity {
   cpuCount: number | null;
   memTotalBytes: number | null;
@@ -1240,6 +1265,11 @@ export const resourceLimitsService = {
       }
     }
 
+    // Refused, not dropped: a client newer than its server saw its choice silently revert to the default.
+    if (b.yieldSignalSource != null && !SIGNAL_SOURCES.includes(b.yieldSignalSource as YieldSignalSource)) {
+      throw new AppError(400, `Activity signal "${String(b.yieldSignalSource).slice(0, 32)}" is unknown to this server: update the Oblihub server`);
+    }
+
     const cpuShares = clamp(b.cpuShares, 2, 262144);
     const mps = normalizeMps(b.mps, { priority: b.priority as StackPriority, visibleGpuIds });
     return {
@@ -1253,9 +1283,7 @@ export const resourceLimitsService = {
       // the admin gate and the min/max check, so whatever the body says is dropped.
       powerLimitWatts: null,
       yieldsToStackIds,
-      yieldSignalSource: typeof b.yieldSignalSource === 'string' && SIGNAL_SOURCES.includes(b.yieldSignalSource as YieldSignalSource)
-        ? b.yieldSignalSource as YieldSignalSource
-        : null,
+      yieldSignalSource: (b.yieldSignalSource as YieldSignalSource | null | undefined) ?? null,
       yieldArmSeconds: b.yieldSignalSource === 'nginx-and-gpu' ? clamp(b.yieldArmSeconds, 10, 86400) : null,
       // Traffic names no GPU, so the modes where it counts on its own cannot be per GPU.
       yieldPerGpu: b.priority === 'critical' && b.yieldPerGpu === true
@@ -1401,6 +1429,13 @@ export const resourceLimitsService = {
     }
 
     await stackService.saveResourceLimits(stackId, limits);
+    if (onlyWatchdogSettingsChanged(stack.resourceLimits, limits)) {
+      // A deferred apply, if any, stays queued: this Save did not apply the caps it is waiting for.
+      const updated = await stackService.getById(stackId);
+      if (!updated) throw new AppError(404, 'Stack not found');
+      logger.info({ stackId, userId: ctx.userId }, 'Priority settings saved: no container touched');
+      return { stack: updated, apply: withYieldWarning(result('stored-only', true, 'Saved. Priority settings take effect within 30 seconds; no container was touched.')) };
+    }
     supersedePending(stackId);
     caps ??= await resourceLimitsService.resolveCapabilities(stack);
     const saved = await stackService.getById(stackId);

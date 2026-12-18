@@ -16,7 +16,7 @@ export const SCOPE_INFO: Record<AiKeyScope, { label: string; help: string }> = {
   'updates.run': { label: 'Updates', help: 'Check for new images, pull, update a container or a stack.' },
   'stacks.power': { label: 'Power', help: 'Start, stop, restart, sleep and wake containers.' },
   'stacks.deploy': { label: 'Deploy', help: 'Deploy, redeploy, pull and roll back a managed stack.' },
-  'compose.write': { label: 'Write compose', help: 'Edit the compose file and .env of its managed stacks (the agent may generate secrets). Never privileged containers, host network/PID or host-root mounts.' },
+  'compose.write': { label: 'Write compose', help: 'Edit the compose file and .env of its managed stacks (the agent may generate secrets), and the limits and priority of its stacks (Resources tab, MPS excepted). Never privileged containers, host network/PID or host-root mounts.' },
   'stacks.create': { label: 'Create stacks', help: 'Create managed stacks on the allowed engines: they join the key automatically.' },
   'stacks.delete': { label: 'Delete stacks', help: 'Down / delete a stack. Always waits for your approval with 2FA.' },
   'console': { label: 'Console', help: 'Run a command or open an interactive shell in a container of its stacks (needs ALLOW_CONSOLE).' },

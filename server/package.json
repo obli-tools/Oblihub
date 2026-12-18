@@ -1,6 +1,6 @@
 {
   "name": "@oblihub/server",
-  "version": "1.0.138",
+  "version": "1.0.139",
   "private": true,
   "main": "dist/src/index.js",
   "scripts": {
