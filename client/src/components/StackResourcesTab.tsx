@@ -112,7 +112,10 @@ function gpuIndexSet(ids: string[] | null | undefined, hostGpus: GpuInfo[]): Set
 }
 
 function criticalSignalLabel(cs: CriticalStackRef): string {
-  return cs.signalSource === 'gpu-util' ? 'nginx + gpu-util' : cs.signalSource === 'nginx-and-gpu' ? 'nginx AND gpu-util' : 'nginx';
+  const signal = cs.signalSource === 'gpu-util' ? 'nginx + gpu-util'
+    : cs.signalSource === 'nginx-and-gpu' ? 'nginx AND gpu-util'
+    : cs.signalSource === 'gpu-only' ? 'gpu-util only' : 'nginx';
+  return cs.perGpu ? `${signal}, per GPU` : signal;
 }
 
 function EngineBadge({ engine }: { engine: EngineSummary | null }) {
@@ -729,6 +732,7 @@ export function StackResourcesView({
             ['nginx-traffic', 'Proxied traffic', 'Any request through the proxy counts.'],
             ['gpu-util', 'Traffic OR GPU', 'Proxied traffic, or GPU work of this stack.'],
             ['nginx-and-gpu', 'Traffic AND GPU (real jobs)', 'GPU work of this stack, only when proxied traffic came shortly before: a client that connects and loads its tools does not count.'],
+            ['gpu-only', 'GPU only', 'GPU work of this stack, proxied traffic never counts: for jobs that do not come through the proxy.'],
           ] as const).map(([value, title, hint]) => (
             <label key={value} className={`flex items-start gap-2 text-xs ${labelCls(readOnly)}`}>
               <input
@@ -760,11 +764,32 @@ export function StackResourcesView({
               <span className="text-text-muted">sec</span>
             </label>
           )}
+          {(limits.yieldSignalSource === 'nginx-and-gpu' || limits.yieldSignalSource === 'gpu-only') && (
+            <label className={`flex items-start gap-2 border-t border-border pt-2 text-xs ${labelCls(readOnly)}`}>
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={limits.yieldPerGpu === true}
+                onChange={e => setLimits({ ...limits, yieldPerGpu: e.target.checked })}
+                disabled={readOnly}
+              />
+              <span>
+                <span className="text-text-primary">Only stop the stacks of the GPU in use</span>
+                <span className="block text-[11px] text-text-muted">
+                  Opportunistic stacks on the other GPUs keep running. A stack granted every GPU, or no GPU at all, still yields whichever GPU works. The busy webhook names no GPU: it reaches every stack.
+                </span>
+              </span>
+            </label>
+          )}
           <div className="text-[11px] text-text-muted">The busy webhook always counts. With the host agent, GPU work is attributed to this stack's own processes.</div>
           {sharesGpuWithOpportunistic && (
             <div className="flex items-start gap-1.5 rounded border border-status-warning/40 bg-status-warning/10 p-2 text-[11px] text-status-warning">
               <AlertTriangle size={12} className="shrink-0 mt-0.5" />
-              <span>On shared GPUs, gpu-util only keeps opportunistic stacks yielded; the first yield comes from traffic or the webhook.</span>
+              <span>
+                This stack shares a GPU with an opportunistic one. {limits.yieldSignalSource === 'nginx-and-gpu' || limits.yieldSignalSource === 'gpu-only'
+                  ? 'Without the host agent\'s per-process GPU view, its GPU work cannot be told apart from theirs: only the webhook can then trigger the first yield.'
+                  : 'Without the host agent\'s per-process GPU view, gpu-util only keeps opportunistic stacks yielded; the first yield comes from traffic or the webhook.'}
+              </span>
             </div>
           )}
         </div>

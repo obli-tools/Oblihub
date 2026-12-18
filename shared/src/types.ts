@@ -120,9 +120,10 @@ export type YieldMode = 'pause' | 'stop';
  * - nginx-traffic: proxied traffic (and the busy webhook);
  * - gpu-util: traffic OR GPU activity;
  * - nginx-and-gpu: GPU activity, but only within `yieldArmSeconds` of proxied traffic — real jobs,
- *   not a client that connects and loads its tools. The busy webhook always counts on its own.
+ *   not a client that connects and loads its tools. The busy webhook always counts on its own;
+ * - gpu-only: GPU activity alone, proxied traffic never counts (jobs that do not come through the proxy).
  */
-export type YieldSignalSource = 'nginx-traffic' | 'gpu-util' | 'nginx-and-gpu' | 'webhook';
+export type YieldSignalSource = 'nginx-traffic' | 'gpu-util' | 'nginx-and-gpu' | 'gpu-only' | 'webhook';
 
 /** Opt-in NVIDIA MPS client settings. Admin only; Opportunistic, Oblihub-managed compose stacks on
  *  GPU-capable engines only. Oblihub never starts/stops the MPS daemon and never changes compute mode. The client
@@ -149,6 +150,9 @@ export interface ResourceLimits {
   yieldSignalSource: YieldSignalSource | null;
   /** nginx-and-gpu only: how long proxied traffic keeps GPU activity counting (s). null = 600. */
   yieldArmSeconds?: number | null;
+  /** nginx-and-gpu / gpu-only on a Critical stack: only the Opportunistic stacks granted the GPU that
+   *  is working yield (those without a GPU, or whose GPUs are unknown, still yield to any). */
+  yieldPerGpu?: boolean | null;
   yieldIdleTimeoutSeconds: number | null;
   yieldMode: YieldMode | null;
   /** Absent in rows saved before MPS support; the server normalises it to null. */
@@ -375,6 +379,7 @@ export interface ResourcesDashStack {
   cpuShares: number | null;
   visibleGpuIds: string[] | null;
   yieldSignalSource: YieldSignalSource | null;
+  yieldPerGpu?: boolean;
   yieldsToStackIds: number[] | null;
   yieldIdleTimeoutSeconds: number | null;
   yieldMode: YieldMode | null;
@@ -483,6 +488,8 @@ export interface CriticalStackRef {
   engineName: string | null;
   sameEngine: boolean;
   signalSource: YieldSignalSource | null;
+  /** Only the stacks granted the working GPU yield. Absent on older servers. */
+  perGpu?: boolean;
   visibleGpuIds: string[] | null;
 }
 

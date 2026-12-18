@@ -63,7 +63,7 @@ export interface DockerResourceUpdate {
 }
 
 const PRIORITIES: readonly StackPriority[] = ['critical', 'normal', 'opportunistic'];
-const SIGNAL_SOURCES: readonly YieldSignalSource[] = ['nginx-traffic', 'gpu-util', 'nginx-and-gpu', 'webhook'];
+const SIGNAL_SOURCES: readonly YieldSignalSource[] = ['nginx-traffic', 'gpu-util', 'nginx-and-gpu', 'gpu-only', 'webhook'];
 const YIELD_MODES: readonly YieldMode[] = ['pause', 'stop'];
 
 const SERVICE_LABEL = 'com.docker.compose.service';
@@ -776,6 +776,7 @@ async function criticalStackRefs(stack: Stack, viewer: { userId: number; role: s
       engineName: r.engine_id != null ? nameById.get(r.engine_id) ?? null : null,
       sameEngine,
       signalSource: limits?.yieldSignalSource ?? null,
+      perGpu: limits?.yieldPerGpu === true,
       visibleGpuIds: limits?.visibleGpuIds ?? null,
     };
   }));
@@ -1256,6 +1257,9 @@ export const resourceLimitsService = {
         ? b.yieldSignalSource as YieldSignalSource
         : null,
       yieldArmSeconds: b.yieldSignalSource === 'nginx-and-gpu' ? clamp(b.yieldArmSeconds, 10, 86400) : null,
+      // Traffic names no GPU, so the modes where it counts on its own cannot be per GPU.
+      yieldPerGpu: b.priority === 'critical' && b.yieldPerGpu === true
+        && (b.yieldSignalSource === 'nginx-and-gpu' || b.yieldSignalSource === 'gpu-only'),
       yieldIdleTimeoutSeconds: clamp(b.yieldIdleTimeoutSeconds, 1, 86400),
       yieldMode: typeof b.yieldMode === 'string' && YIELD_MODES.includes(b.yieldMode as YieldMode) ? b.yieldMode as YieldMode : null,
       // Body-level MPS rules here (Opportunistic, visible GPU, allow-listed directory); the admin rule

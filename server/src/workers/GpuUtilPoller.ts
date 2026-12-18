@@ -1,7 +1,7 @@
 import { logger } from '../utils/logger';
 import { db } from '../db';
 import { withTimeout } from '../utils/withTimeout';
-import { DEFAULT_ARM_SECONDS, markCriticalBusy, setCriticalGates } from '../state/criticalActivity.state';
+import { DEFAULT_ARM_SECONDS, markCriticalBusy, seesGpu as sees, setCriticalGates, setOpportunisticGpus, type Gate } from '../state/criticalActivity.state';
 import { dockerService } from '../services/docker.service';
 import { engineHostService } from '../services/engineHost.service';
 import { getYieldedStackIds } from './PriorityWatchdogWorker';
@@ -118,12 +118,6 @@ function toVisibleSet(ids: string[] | null | undefined): Set<string> | null {
   return out;
 }
 
-function sees(visible: Set<string> | null, gpu: GpuReading): boolean {
-  if (visible == null) return true;
-  if (visible.has(gpu.index)) return true;
-  return gpu.uuid != null && (visible.has(gpu.uuid) || visible.has(gpu.uuid.toLowerCase()));
-}
-
 function utilOf(gpu: GpuReading): number {
   // The higher of the two: an inference workload may be VRAM-bound with idle compute.
   return Math.max(Number.isFinite(gpu.utilGpu) ? gpu.utilGpu : 0, Number.isFinite(gpu.utilMem) ? gpu.utilMem : 0);
@@ -188,22 +182,24 @@ export function attributedHit(
   return oppHere ? 'ambiguous' : 'hit';
 }
 
-/** hit: a GPU the Critical stack can see is busy and not ambiguous. suppressed: a busy GPU was ignored as ambiguous. */
+/** hit: a GPU the Critical stack can see is busy and not ambiguous (`gpus`: all of them, for the per-GPU
+ *  gate). suppressed: a busy GPU was ignored as ambiguous. */
 export function bindingHits(
   binding: CriticalGpuBinding,
   readings: GpuReadings,
   opps: OpportunisticGpuBinding[],
   yielded: Set<number>,
   threshold = UTIL_THRESHOLD_PERCENT,
-): { hit: boolean; suppressed: boolean } {
+): { hit: boolean; suppressed: boolean; gpus: GpuReading[] } {
   let suppressed = false;
+  const gpus: GpuReading[] = [];
   for (const gpu of readings.gpus) {
     if (!sees(binding.visible, gpu)) continue;
     if (!(utilOf(gpu) > threshold)) continue;
     if (readings.processes != null) {
       // Per-process view: the load counts only when it is this stack's own.
       const r = attributedHit(binding, gpu, readings.processes, opps, yielded, threshold);
-      if (r === 'hit') return { hit: true, suppressed: false };
+      if (r === 'hit') gpus.push(gpu);
       if (r === 'ambiguous') suppressed = true;
       continue;
     }
@@ -211,9 +207,9 @@ export function bindingHits(
       suppressed = true;
       continue;
     }
-    return { hit: true, suppressed: false };
+    gpus.push(gpu);
   }
-  return { hit: false, suppressed };
+  return { hit: gpus.length > 0, suppressed, gpus };
 }
 
 /** The parts of `docker inspect` that decide GPU access (Docker.ContainerInspectInfo fits it). */
@@ -411,7 +407,7 @@ async function refreshBindings(): Promise<void> {
     .whereNotNull('resource_limits')
     .select('id', 'engine_id', 'resource_limits') as Array<{ id: number; engine_id: number | null; resource_limits: unknown }>;
 
-  const criticals: Array<CriticalGpuBinding & { signal: YieldSignalSource | null; armSeconds: number | null }> = [];
+  const criticals: Array<CriticalGpuBinding & { signal: YieldSignalSource | null; armSeconds: number | null; perGpu: boolean }> = [];
   // No `visible` here: an Opportunistic stack's GPUs come from its containers (classifyGpuUse).
   const opps: Array<Omit<OpportunisticGpuBinding, 'visible'> & { signal: YieldSignalSource | null }> = [];
   for (const row of rows) {
@@ -430,7 +426,7 @@ async function refreshBindings(): Promise<void> {
     if (limits.priority === 'critical') {
       // The Critical side keeps its stored ids: narrower than what it was granted only makes it look
       // less busy (a missed yield), never an opportunistic stack's load taken for its own.
-      criticals.push({ stackId: row.id, engineId: row.engine_id, visible: toVisibleSet(limits.visibleGpuIds), signal, armSeconds: limits.yieldArmSeconds ?? null });
+      criticals.push({ stackId: row.id, engineId: row.engine_id, visible: toVisibleSet(limits.visibleGpuIds), signal, armSeconds: limits.yieldArmSeconds ?? null, perGpu: limits.yieldPerGpu === true });
     } else if (limits.yieldsToStackIds && limits.yieldsToStackIds.length > 0) {
       opps.push({
         stackId: row.id,
@@ -444,15 +440,20 @@ async function refreshBindings(): Promise<void> {
   // WHY both: the old Resources tab stored the signal choice on the Opportunistic stack, while the
   // poller only read it from the Critical one — so 'gpu-util' picked on an opportunistic stack silently did nothing.
   const gpuActive = (c: { stackId: number; signal: YieldSignalSource | null }) =>
-    c.signal === 'gpu-util' || c.signal === 'nginx-and-gpu' || opps.some((o) => o.yieldsTo.has(c.stackId) && o.signal === 'gpu-util');
+    c.signal === 'gpu-util' || c.signal === 'nginx-and-gpu' || c.signal === 'gpu-only' || opps.some((o) => o.yieldsTo.has(c.stackId) && o.signal === 'gpu-util');
 
   // How each Critical stack's sources combine (criticalActivity.state): nginx-and-gpu = GPU work
-  // that follows proxied traffic; every other stack keeps "any source counts".
-  const gates = new Map<number, { requireTrafficAndGpu: boolean; armMs: number }>();
+  // that follows proxied traffic, gpu-only = GPU work alone; every other stack keeps "any source counts".
+  const gates = new Map<number, Gate & { engineId: number }>();
   for (const c of criticals) {
-    if (c.signal !== 'nginx-and-gpu') continue;
+    if (c.signal !== 'nginx-and-gpu' && c.signal !== 'gpu-only') continue;
     const arm = c.armSeconds != null && c.armSeconds > 0 ? c.armSeconds : DEFAULT_ARM_SECONDS;
-    gates.set(c.stackId, { requireTrafficAndGpu: true, armMs: arm * 1000 });
+    gates.set(c.stackId, {
+      mode: c.signal === 'gpu-only' ? 'gpu-only' : 'traffic-and-gpu',
+      armMs: arm * 1000,
+      perGpu: c.perGpu,
+      engineId: c.engineId,
+    });
   }
   setCriticalGates(gates);
 
@@ -484,6 +485,7 @@ async function refreshBindings(): Promise<void> {
     visible: gpuSets.get(stackId) ?? null,
     yieldsTo,
   }));
+  setOpportunisticGpus(new Map(opportunists.map((o) => [o.stackId, { engineId: o.engineId, gpus: o.visible }])));
 }
 
 async function pollOnce(): Promise<void> {
@@ -509,7 +511,7 @@ async function pollOnce(): Promise<void> {
     for (const b of engineBindings) {
       const r = bindingHits(b, readings, opps, yielded);
       if (r.hit) {
-        markCriticalBusy(b.stackId, now, 'gpu');
+        markCriticalBusy(b.stackId, now, 'gpu', r.gpus);
       } else if (r.suppressed) {
         const last = suppressedLoggedAt.get(b.stackId) ?? 0;
         if (now - last >= SUPPRESSED_LOG_INTERVAL_MS) {

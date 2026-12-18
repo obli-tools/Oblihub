@@ -217,6 +217,7 @@ router.get('/dashboard', async (req, res, next) => {
         cpuShares: limits?.cpuShares ?? null,
         visibleGpuIds: limits?.visibleGpuIds ?? null,
         yieldSignalSource: limits?.yieldSignalSource ?? null,
+        yieldPerGpu: limits?.yieldPerGpu === true,
         yieldsToStackIds: limits?.yieldsToStackIds ?? null,
         yieldIdleTimeoutSeconds: limits?.yieldIdleTimeoutSeconds ?? null,
         yieldMode: limits?.yieldMode ?? null,

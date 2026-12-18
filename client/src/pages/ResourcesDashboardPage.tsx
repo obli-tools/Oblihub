@@ -711,8 +711,11 @@ function Th({ children, className = '' }: { children: ReactNode; className?: str
 function signalCell(s: ResourcesDashStack): ReactNode {
   if (s.priority === 'critical') {
     return (
-      <span className="font-mono text-[11px] text-text-secondary" title="Proxied traffic and the busy webhook always count">
-        {s.yieldSignalSource === 'gpu-util' ? 'nginx + gpu-util' : s.yieldSignalSource === 'nginx-and-gpu' ? 'nginx AND gpu-util' : 'nginx'}
+      <span className="font-mono text-[11px] text-text-secondary" title={s.yieldPerGpu ? 'Only the stacks of the GPU in use yield. The busy webhook always counts' : 'The busy webhook always counts'}>
+        {s.yieldSignalSource === 'gpu-util' ? 'nginx + gpu-util'
+          : s.yieldSignalSource === 'nginx-and-gpu' ? 'nginx AND gpu-util'
+          : s.yieldSignalSource === 'gpu-only' ? 'gpu-util only' : 'nginx'}
+        {s.yieldPerGpu ? ', per GPU' : ''}
       </span>
     );
   }

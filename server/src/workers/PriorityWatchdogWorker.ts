@@ -162,7 +162,7 @@ function refOf(state: WatchdogState): StackRef | null {
 }
 
 function withinWindow(state: WatchdogState, now: number): boolean {
-  const last = getLatestBusyAtAcross(state.yieldsToStackIds);
+  const last = getLatestBusyAtAcross(state.yieldsToStackIds, state.stackId);
   return last != null && (now - last) <= state.yieldIdleTimeoutMs;
 }
 
@@ -625,7 +625,8 @@ async function evaluateUnlocked(): Promise<void> {
   for (const state of opportunisticStates.values()) {
     if (state.failedUntil > now) continue;
     // Latest activity across ALL Critical stacks this one yields to. Any source (nginx tail,
-    // GPU poller, webhook) that stamped one of those Critical IDs counts.
+    // GPU poller, webhook) that stamped one of those Critical IDs counts, within the Critical
+    // stack's gate (signal mode, and per-GPU: only activity on a GPU this stack was granted).
     const inWindow = withinWindow(state, now);
     if (inWindow && !state.isYielded) {
       await yieldStack(state, 'critical-activity');
